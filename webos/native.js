@@ -19,6 +19,7 @@ window.prepareWebOSProject=async(doc,identity,codec)=>{
     activate(change){applyTheme(store.settings.theme||'system');history.replaceState(null,'',location.pathname+'#/projects');
       mountShell(document.querySelector('#app'));store.addEventListener('change',change);store.addEventListener('timer',change);},
     async snapshot(){
+      await store.settleTimerStop();
       const backup=structuredClone(await store.exportAll()),attachments=[];
       for(const path of logoPaths(backup)){const blob=await files().read(path);attachments.push({path,size:blob.size,type:blob.type});}
       return {backup,timer:structuredClone(store.timer),attachments,files:await codec.pack(attachments,p=>files().read(p))};

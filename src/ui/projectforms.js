@@ -323,6 +323,11 @@ export function openProjectForm({ project = null, clientId = null, onSaved = nul
     required: true, maxLength: 80, autocomplete: 'off',
   });
   const nameErr = fieldError(name);
+  const locationSelect = el('select.select', { 'aria-label': 'Work location' },
+    el('option', { value: '' }, 'Browser time zone'),
+    store.locations.map((location) => el('option', {
+      value: location.id, selected: location.id === project?.locationId,
+    }, location.name)));
   const clientSel = el('select.select', {},
     clients.map((c) => el('option', { value: c.id, selected: c.id === (project?.clientId || clientId) }, c.name))
   );
@@ -414,6 +419,7 @@ export function openProjectForm({ project = null, clientId = null, onSaved = nul
       }
       const data = {
         clientId: clientSel.value,
+        locationId: locationSelect.value || null,
         name: name.value.trim(),
         rate: rateOnSave(project?.rate ?? null, r.value, rateFrom.value || null),
         billable: billable.input.checked,
@@ -437,6 +443,9 @@ export function openProjectForm({ project = null, clientId = null, onSaved = nul
   },
     el('div', {}, field('Name', name), nameErr),
     field('Client', clientSel),
+    store.locations.length > 0 && field('Work location', locationSelect, {
+      hint: 'New timers and time entries use this location’s calendar.',
+    }),
     el('div.form-grid', {},
       el('div', {}, field('Hourly rate', rate), rateErr),
       el('div', {}, field('Rate applies from', rateFrom), rateFromErr)
@@ -452,4 +461,28 @@ export function openProjectForm({ project = null, clientId = null, onSaved = nul
   );
 
   const modal = openModal({ title: isEdit ? 'Edit project' : 'New project', content: form });
+}
+
+export function openLocationForm() {
+  const name = el('input.input', { name: 'location-name', required: true, maxLength: 80 });
+  const zone = el('input.input', {
+    name: 'location-zone', required: true,
+    value: Intl.DateTimeFormat().resolvedOptions().timeZone,
+  });
+  const error = el('p.field-hint.field-warn', { hidden: true, role: 'alert' });
+  const save = el('button.btn.btn-primary.btn-block', { type: 'submit' }, 'Add location');
+  const form = el('form.form', {}, field('Location name', name), field('Time zone', zone), error, save);
+  const modal = openModal({ title: 'New work location', content: form });
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    try {
+      await store.addLocation({ name: name.value, zone: zone.value });
+      modal.close();
+    } catch (failure) {
+      error.textContent = failure.message;
+      error.hidden = false;
+      save.disabled = false;
+    }
+  });
 }

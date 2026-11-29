@@ -4,7 +4,7 @@ import { el, clear, keepFocus } from '../ui/dom.js';
 import { icon } from '../ui/icons.js';
 import { toast } from '../ui/toast.js';
 import { colorDot } from '../ui/fields.js';
-import { openClientForm, openProjectForm } from '../ui/projectforms.js';
+import { openClientForm, openLocationForm, openProjectForm } from '../ui/projectforms.js';
 import { store, rateAt } from '../lib/store.js';
 import { fmtMoney } from '../lib/util.js';
 import { fmtDuration, todayISO, daysApart } from '../lib/time.js';
@@ -45,10 +45,12 @@ export function projectsView() {
         el('h1.page-title', {}, 'Projects'),
         el('p.page-sub', {}, 'Clients, projects, and rates')
       ),
-      el('button.btn.btn-primary.btn-slim', {
-        html: icon('plus', 16, 2.2),
-        onclick: () => openClientForm(),
-      }, ' New client')
+      el('div.row', {},
+        el('button.btn.btn-ghost.btn-slim', { onclick: openLocationForm }, 'New location'),
+        el('button.btn.btn-primary.btn-slim', {
+          html: icon('plus', 16, 2.2),
+          onclick: () => openClientForm(),
+        }, ' New client'))
     ),
     body
   );
@@ -164,6 +166,7 @@ export function projectsView() {
               p.archived && el('span.chip.chip-plain', {}, 'Archived')
             ),
             el('div.project-sub', {}, p.billable ? rateText(p.rate, inherited, cur) : 'Internal work'),
+            store.location(p.locationId) && el('div.project-sub', {}, store.location(p.locationId).name),
             budgets.has(p.id) && budgetLine(budgets.get(p.id), cur)
           ),
           // An archived client's projects are managed by restoring the

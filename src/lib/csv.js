@@ -70,16 +70,19 @@ export const CSV_HEADER = [
  * so the export shows exactly what the app shows.
  */
 export function entriesToCSV(entries, store) {
-  const lines = [toCSVLine(CSV_HEADER)];
+  const regional = entries.some((entry) => store.entryContext(entry).locationId);
+  const header = regional ? [...CSV_HEADER, 'Work location', 'Time zone'] : CSV_HEADER;
+  const lines = [toCSVLine(header)];
   for (const e of entries) {
     const project = store.project(e.projectId);
     const client = store.client(project?.clientId);
+    const { locationId, timeZone } = store.entryContext(e);
     lines.push(toCSVLine([
       e.date,
       // 24-hour local clock times, empty on a duration-only entry. The
       // Date column carries the day, so these are the times of day.
-      e.startedAt ? timeValueOf(e.startedAt) : '',
-      e.endedAt ? timeValueOf(e.endedAt) : '',
+      e.startedAt ? timeValueOf(e.startedAt, timeZone) : '',
+      e.endedAt ? timeValueOf(e.endedAt, timeZone) : '',
       client?.name || '',
       project?.name || '',
       e.task,
@@ -94,7 +97,8 @@ export function entriesToCSV(entries, store) {
       e.billable ? store.entryAmount(e).toFixed(2) : '',
       // Local calendar date, like every other date in the app (the UTC
       // date can be a day off around midnight).
-      e.invoicedAt ? isoOf(new Date(e.invoicedAt)) : '',
+      e.invoicedAt ? isoOf(new Date(e.invoicedAt), timeZone) : '',
+      ...(regional ? [store.location(locationId)?.name || '', timeZone || ''] : []),
     ]));
   }
   return lines.join('\r\n');

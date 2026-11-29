@@ -71,19 +71,23 @@ export function openEntryForm({ date = todayISO(), entry = null, prefill = null,
      an end and the duration follows, change the duration and the end
      moves. An end at or before its start is the small hours of the next
      morning, which is how a night shift is worked. */
+  const sourceZone = src ? store.entryContext(src).timeZone : null;
+  const workZone = () => entry && project.value === entry.projectId
+    ? sourceZone : store.workContext(project.value).timeZone;
   const startTime = el('input.input', {
-    type: 'time', value: src?.startedAt ? timeValueOf(src.startedAt) : '',
+    type: 'time', value: src?.startedAt ? timeValueOf(src.startedAt, sourceZone) : '',
   });
   const endTime = el('input.input', {
-    type: 'time', value: src?.endedAt ? timeValueOf(src.endedAt) : '',
+    type: 'time', value: src?.endedAt ? timeValueOf(src.endedAt, sourceZone) : '',
   });
 
   /** The span the fields describe right now, or nulls. */
   const readTimes = () => {
     const date = dateInput.value || todayISO();
-    const startedAt = msAt(date, startTime.value);
-    let endedAt = msAt(date, endTime.value);
-    if (startedAt && endedAt && endedAt <= startedAt) endedAt = msAt(date, endTime.value, 1);
+    const zone = workZone();
+    const startedAt = msAt(date, startTime.value, 0, zone);
+    let endedAt = msAt(date, endTime.value, 0, zone);
+    if (startedAt && endTime.value && endTime.value <= startTime.value) endedAt = msAt(date, endTime.value, 1, zone);
     return { startedAt, endedAt };
   };
 
@@ -117,8 +121,8 @@ export function openEntryForm({ date = todayISO(), entry = null, prefill = null,
         checkOverlap();
         return;
       }
-      if (startedAt && !endTime.value) endTime.value = timeValueOf(startedAt + secs * 1000);
-      else if (endedAt && !startTime.value) startTime.value = timeValueOf(endedAt - secs * 1000);
+      if (startedAt && !endTime.value) endTime.value = timeValueOf(startedAt + secs * 1000, workZone());
+      else if (endedAt && !startTime.value) startTime.value = timeValueOf(endedAt - secs * 1000, workZone());
     }
     checkOverlap();
   };
@@ -126,8 +130,8 @@ export function openEntryForm({ date = todayISO(), entry = null, prefill = null,
     const secs = parseDuration(duration.value);
     if (!Number.isFinite(secs) || secs <= 0) return;
     const { startedAt, endedAt } = readTimes();
-    if (startedAt) endTime.value = timeValueOf(startedAt + secs * 1000);
-    else if (endedAt) startTime.value = timeValueOf(endedAt - secs * 1000);
+    if (startedAt) endTime.value = timeValueOf(startedAt + secs * 1000, workZone());
+    else if (endedAt) startTime.value = timeValueOf(endedAt - secs * 1000, workZone());
     checkOverlap();
   };
   startTime.addEventListener('change', () => onTimeEdit(startTime));
@@ -165,7 +169,7 @@ export function openEntryForm({ date = todayISO(), entry = null, prefill = null,
     const name = [project?.name || 'another entry', first.task].filter(Boolean).join(' · ');
     overlapNote.hidden = false;
     overlapNote.textContent = clashes.length === 1
-      ? `Overlaps ${name}, ${fmtTimeRange(first.startedAt, first.endedAt)}. Saving is fine if that is what happened.`
+      ? `Overlaps ${name}, ${fmtTimeRange(first.startedAt, first.endedAt, store.entryContext(first).timeZone)}. Saving is fine if that is what happened.`
       : `Overlaps ${clashes.length} entries, starting with ${name}. Saving is fine if that is what happened.`;
   }
   dateInput.addEventListener('change', () => { loadDay().catch(console.error); });
@@ -217,6 +221,7 @@ export function openEntryForm({ date = todayISO(), entry = null, prefill = null,
   project.addEventListener('change', refreshSuggestions);
   refreshSuggestions();
 
+  const clockError = el('p.field-hint.field-warn', { hidden: true, role: 'alert' });
   const save = el('button.btn.btn-primary.btn-block', { type: 'submit' }, isEdit ? 'Save changes' : 'Log time');
 
   const form = el('form.form', {
@@ -240,14 +245,20 @@ export function openEntryForm({ date = todayISO(), entry = null, prefill = null,
          and a duration to go on, the other is derived rather than left as
          half a fact. */
       let { startedAt, endedAt } = readTimes();
+      clockError.hidden = true;
+      if ((startTime.value && startedAt == null) || (endTime.value && endedAt == null)) {
+        clockError.textContent = 'That clock time does not exist on this date in the work location.';
+        clockError.hidden = false;
+        return;
+      }
       // The time controls display minutes, while timers retain seconds
       // and milliseconds (and may span more than one day). An unrelated
       // edit must not replace those recorded instants with the controls'
       // less precise representation.
-      if (src?.startedAt && src?.endedAt && dateInput.value === src.date
+      if (src?.startedAt && src?.endedAt && workZone() === sourceZone && dateInput.value === src.date
         && seconds === src.seconds
-        && startTime.value === timeValueOf(src.startedAt)
-        && endTime.value === timeValueOf(src.endedAt)) {
+        && startTime.value === timeValueOf(src.startedAt, sourceZone)
+        && endTime.value === timeValueOf(src.endedAt, sourceZone)) {
         startedAt = src.startedAt;
         endedAt = src.endedAt;
       }
@@ -281,6 +292,7 @@ export function openEntryForm({ date = todayISO(), entry = null, prefill = null,
   },
     el('div', {}, field('Project', project), projectErr),
     field('Task', task, { hint: 'Group work inside a project, reports can total by task.' }),
+    clockError,
     taskList,
     el('div.form-grid', {},
       el('div', {}, field('Date', dateInput), dateErr),
@@ -405,7 +417,7 @@ function openLockedEntry(entry, onSaved) {
       row('Project', [project?.name || 'No project', entry.task].filter(Boolean).join(' · ')),
       row('Client', client?.name || 'No client'),
       row('Date', fmtDay(entry.date, { year: true })),
-      entry.startedAt && entry.endedAt && row('Time', fmtTimeRange(entry.startedAt, entry.endedAt)),
+      entry.startedAt && entry.endedAt && row('Time', fmtTimeRange(entry.startedAt, entry.endedAt, store.entryContext(entry).timeZone)),
       row('Duration', fmtClock(entry.seconds)),
       entry.billable && row('Rate', `${fmtMoney(store.effectiveRate(entry), currency)}/h (locked)`),
       entry.billable && row('Amount', fmtMoney(store.entryAmount(entry), currency)),

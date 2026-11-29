@@ -74,6 +74,8 @@ export function reportsView() {
   let range = 'week';
   let groupBy = 'client';
   let billing = 'all';
+  let locationId = '';
+  const reportToday = () => todayISO(store.location(locationId)?.zone);
   let customFrom = addDays(todayISO(), -29);
   let customTo = todayISO();
   let invoiceFilter = 'all';
@@ -139,9 +141,16 @@ export function reportsView() {
 
   const headActions = el('div.row.head-actions', {}, timesheetBtn, printBtn, exportBtn);
   const invoiceActions = el('div.row', { hidden: true }, newInvoiceBtn);
+  const workLocation = el('select.select', {
+    'aria-label': 'Report work location',
+    onchange: (event) => { locationId = event.currentTarget.value; rerender(); },
+  }, el('option', { value: '' }, 'All locations'),
+  store.locations.map(({ id, name }) => el('option', { value: id }, name)));
   const controls = el('div.report-controls', {},
     rangeSeg,
     customRow,
+    store.locations.length > 0 && el('div.group-row', {},
+      el('label.group-pair', {}, el('span.group-label', {}, 'Work location'), workLocation)),
     // Each label and the control it names wrap as one unit: loose in the
     // row, "Billing" was left stranded at the end of the first line with
     // its own control alone on the next, reading as part of "Group by".
@@ -208,7 +217,7 @@ export function reportsView() {
   /* ---------- range handling ---------- */
 
   function currentRange() {
-    const today = todayISO();
+    const today = reportToday();
     const ws = store.settings.weekStart;
     if (range === 'week') return { from: weekStartOf(today, ws), to: addDays(weekStartOf(today, ws), 6) };
     if (range === 'lastweek') {
@@ -300,7 +309,7 @@ export function reportsView() {
    */
   function previousRange() {
     const cur = currentRange();
-    const today = todayISO();
+    const today = reportToday();
     const partial = today < cur.to;
     if (range === 'week' || range === 'lastweek') {
       return {
@@ -361,9 +370,7 @@ export function reportsView() {
     if (seq !== renderSeq) return;
     // Unbilled means billable work not yet invoiced; non-billable entries
     // only appear under All.
-    const filterBilling = (all) => (billing === 'all' ? all
-      : billing === 'invoiced' ? all.filter((e) => !!e.invoicedAt)
-        : all.filter((e) => e.billable && !e.invoicedAt));
+    const filterBilling = (all) => store.filterEntries(all, { billing, locationId });
     const entries = filterBilling(fetched);
     lastEntries = entries;
     lastRange = { from, to };

@@ -2,8 +2,18 @@ import { describe, it, expect } from 'vitest';
 import {
   parseDuration, fmtClock, fmtTimer, fmtDuration, toHours, roundSeconds,
   isoOf, dateOf, addDays, weekStartOf, weekDays, monthKeyOf, monthKeysBetween,
-  monthDays, shiftMonth, timePartOf,
+  monthDays, shiftMonth, timePartOf, msAt, timerPortions,
 } from '../src/lib/time.js';
+
+it('uses real elapsed seconds at daylight-saving boundaries and rejects a skipped wall time', () => {
+  const zone = 'America/Los_Angeles';
+  expect(msAt('2026-03-08', '02:30', 0, zone)).toBeNull();
+  expect(msAt('2026-11-01', '01:30', 0, zone)).toBe(Date.parse('2026-11-01T08:30:00Z'));
+  const start = Date.parse('2026-03-08T07:30:00Z');
+  expect(timerPortions(start, 25 * 3600, zone).map(({ date, seconds }) => [date, seconds])).toEqual([
+    ['2026-03-07', 1800], ['2026-03-08', 23 * 3600], ['2026-03-09', 5400],
+  ]);
+});
 
 describe('parseDuration', () => {
   it('parses h:mm and h:mm:ss', () => {

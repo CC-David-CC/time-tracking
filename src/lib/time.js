@@ -7,12 +7,27 @@
 const pad2 = (n) => String(n).padStart(2, '0');
 
 /** Local-calendar ISO date of a Date (no UTC shifting). */
-export function isoOf(date) {
+const wallClocks = new Map();
+function wallParts(date, zone) {
+  if (!wallClocks.has(zone)) {
+    wallClocks.set(zone, new Intl.DateTimeFormat('en-GB', {
+      timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+    }));
+  }
+  return Object.fromEntries(wallClocks.get(zone).formatToParts(date).map(({ type, value }) => [type, value]));
+}
+
+export function isoOf(date, zone) {
+  if (zone) {
+    const { year, month, day } = wallParts(date, zone);
+    return `${year}-${month}-${day}`;
+  }
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
 }
 
-export function todayISO() {
-  return isoOf(new Date());
+export function todayISO(zone) {
+  return isoOf(new Date(), zone);
 }
 
 export function isCivilDate(value) {
@@ -194,19 +209,24 @@ export function roundSeconds(seconds, minutes = 0) {
 const TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
 
 /** "9:00 AM" or "09:00", in the user's own convention. */
-export function fmtTime(ms) {
+export function fmtTime(ms, zone) {
+  if (zone) return new Date(ms).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit', timeZone: zone });
   return TIME_FMT.format(new Date(ms));
 }
 
 /** "9:00 AM – 10:30 AM", or null when either end is missing. */
-export function fmtTimeRange(startMs, endMs) {
+export function fmtTimeRange(startMs, endMs, zone) {
   if (!startMs || !endMs) return null;
-  return `${fmtTime(startMs)} – ${fmtTime(endMs)}`;
+  return `${fmtTime(startMs, zone)} – ${fmtTime(endMs, zone)}`;
 }
 
 /** "HH:MM" in 24-hour local time, the value an <input type="time"> wants. */
-export function timeValueOf(ms) {
+export function timeValueOf(ms, zone) {
   const d = new Date(ms);
+  if (zone) {
+    const { hour, minute } = wallParts(d, zone);
+    return `${hour}:${minute}`;
+  }
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
@@ -216,12 +236,47 @@ export function timeValueOf(ms) {
  * result forward, which is how an end time before its start reads as the
  * small hours of the next morning rather than as negative work.
  */
-export function msAt(dateISO, timeValue, plusDays = 0) {
+export function msAt(dateISO, timeValue, plusDays = 0, zone) {
   const m = String(timeValue ?? '').match(/^(\d{1,2}):([0-5]\d)(?::([0-5]\d))?$/);
-  if (!dateISO || !m) return null;
+  if (!isCivilDate(dateISO) || !m || Number(m[1]) >= 24) return null;
+  if (zone) {
+    const date = plusDays ? addDays(dateISO, plusDays) : dateISO;
+    const wall = `${date}T${pad2(+m[1])}:${m[2]}:${m[3] || '00'}`;
+    const guess = Date.parse(wall + 'Z');
+    const local = (instant) => {
+      const { year, month, day, hour, minute, second } = wallParts(instant, zone);
+      return `${year}-${month}-${day}T${hour}:${minute}:${second}`;
+    };
+    const candidates = [-86400000, 0, 86400000].map((delta) => {
+      const sampled = guess + delta;
+      return guess - (Date.parse(local(sampled) + 'Z') - sampled);
+    }).filter((instant) => local(instant) === wall);
+    return candidates.length ? Math.min(...candidates) : null;
+  }
   const [y, mo, d] = dateISO.split('-').map(Number);
   if (!y || !mo || !d) return null;
   return new Date(y, mo - 1, d + plusDays, +m[1], +m[2], +(m[3] || 0), 0).getTime();
+}
+
+/** Whole-second portions of a timer, cut at the work location's day boundaries. */
+export function timerPortions(startedAt, seconds, zone) {
+  const dateAt = (offset) => isoOf(new Date(startedAt + offset * 1000), zone);
+  const portions = [];
+  for (let start = 0; start < seconds;) {
+    const date = dateAt(start);
+    let end = seconds;
+    if (dateAt(seconds - 1) !== date) {
+      let low = start + 1;
+      while (low < end) {
+        const mid = Math.floor((low + end) / 2);
+        if (dateAt(mid) === date) low = mid + 1;
+        else end = mid;
+      }
+    }
+    portions.push({ date, seconds: end - start, startedAt: startedAt + start * 1000, endedAt: startedAt + end * 1000 });
+    start = end;
+  }
+  return portions;
 }
 
 /**

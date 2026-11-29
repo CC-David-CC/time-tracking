@@ -171,6 +171,7 @@ export function timerView() {
           ),
           el('div.timer-running-sub', {},
             client?.name || '',
+            store.location(t.locationId) && el('span.chip.chip-plain', {}, store.location(t.locationId).name),
             !t.billable && el('span.chip.chip-plain', {}, 'Non-billable')
           )
         ),

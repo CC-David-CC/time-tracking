@@ -32,6 +32,40 @@ async function seedProject({ clientRate = 100, projectRate = null, billable = tr
 }
 
 describe('editable WebOS timesheet records', () => {
+  it('records an overnight timer in both work months and preserves its location', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-01T07:30:00Z'));
+      const { client, project } = await seedProject();
+      const west = await store.addLocation({ name: 'West fixture', zone: 'America/Los_Angeles' });
+      const tokyo = await store.addLocation({ name: 'East fixture', zone: 'Asia/Tokyo' });
+      await store.updateProject(project.id, { locationId: west.id });
+      const east = await store.addProject({ clientId: client.id, name: 'East', locationId: tokyo.id });
+      await store.startTimer({ projectId: project.id, task: 'Night work' });
+      vi.advanceTimersByTime(3600000);
+      const logged = await store.stopTimer();
+      expect(logged.seconds).toBe(3600);
+      expect(logged.portions.map(({ date, seconds }) => [date, seconds])).toEqual([
+        ['2026-11-30', 1800], ['2026-12-01', 1800],
+      ]);
+      await store.updateClient(client.id, { minimumMinutes: 45 });
+      expect(logged.portions.map((entry) => store.billedSeconds(entry))).toEqual([2700, 900]);
+      await store.updateProject(project.id, { locationId: tokyo.id });
+      await store.startTimer({ projectId: east.id, task: 'East work' });
+      vi.advanceTimersByTime(600000);
+      await store.stopTimer();
+      const entries = await store.entriesBetween('2026-11-30', '2026-12-01');
+      expect(store.filterEntries(entries, { locationId: west.id })).toHaveLength(2);
+      expect(store.filterEntries(entries, { locationId: tokyo.id })).toHaveLength(1);
+      expect(() => validateTimesheetRecords({ backup: null })).toThrow(/Invalid timesheet backup/);
+      expect(() => validateTimesheetRecords({ backup: { app: 'hourly' } })).toThrow(/Invalid timesheet backup/);
+      const backup = await store.exportAll();
+      expect(() => validateTimesheetRecords({ backup })).not.toThrow();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('preserves leap-day entries and rejects impossible dates before moving an entry', async () => {
     const { project } = await seedProject();
     const entry = await store.addEntry({ date: '2028-02-29', projectId: project.id, seconds: 3600 });

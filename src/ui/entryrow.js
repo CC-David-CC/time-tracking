@@ -24,7 +24,7 @@ export function entryRow(entry, { onResume = null, select = null } = {}) {
   const title = [project?.name || 'No project', entry.task].filter(Boolean).join(' · ');
   // When the entry knows its clock times, they belong in the row: a day
   // nobody can reconstruct is unauditable even to the person who worked it.
-  const times = fmtTimeRange(entry.startedAt, entry.endedAt);
+  const times = fmtTimeRange(entry.startedAt, entry.endedAt, store.entryContext(entry).timeZone);
   const what = `${title}, ${fmtClock(entry.seconds)}${times ? `, ${times}` : ''}`;
   // Bulk edit cannot touch an invoiced entry, so its row says so instead
   // of offering a selection it will not make.

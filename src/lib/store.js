@@ -48,7 +48,8 @@ import {workspaceUser,records,files} from './workspace.js';
  */
 
 import { uid, round2, sum, textMatches } from './util.js';
-import { monthKeyOf, monthDays, isoOf, isCivilDate, addDays, daysApart, todayISO, roundSeconds, toHours } from './time.js';
+import { monthKeyOf, monthDays, msAt, isoOf, isCivilDate, addDays, daysApart, todayISO, roundSeconds, timeValueOf, timerPortions, toHours } from './time.js';
+import { workLocation } from './project.js';
 import { offline, isNetworkError } from './offline.js';
 
 /* ---------- effective-dated rates ----------
@@ -420,6 +421,7 @@ class Store extends EventTarget {
   #kvBase = new Map(); // kv key -> Set of record ids
   #monthTouched = new Map(); // "YYYY-MM" -> ms of last read, for "what is on screen"
   #refreshing = false;
+  #timerStop = null;
 
   async init() {
     // Resolve the user before any reads: the offline mirror is namespaced
@@ -933,6 +935,29 @@ class Store extends EventTarget {
     return this.projects.find((p) => p.id === id) || null;
   }
 
+  get locations() { return this.settings.locations ?? []; }
+
+  location(id) { return this.locations.find((location) => location.id === id); }
+
+  workContext(projectId) {
+    const location = this.location(this.project(projectId)?.locationId);
+    return { locationId: location?.id ?? null, timeZone: location?.zone ?? null };
+  }
+
+  entryContext(entry) {
+    if ('locationId' in entry) return { locationId: entry.locationId, timeZone: entry.timeZone ?? null };
+    return this.workContext(entry.projectId);
+  }
+
+  async addLocation(fields) {
+    const location = workLocation({ ...fields, id: uid() });
+    if (this.locations.some(({ name }) => name.toLowerCase() === location.name.toLowerCase())) {
+      throw new Error('A work location with that name already exists.');
+    }
+    await this.updateSettings({ locations: [...this.locations, location] });
+    return location;
+  }
+
   activeProjects() {
     return this.projects.filter((p) => !p.archived);
   }
@@ -941,10 +966,11 @@ class Store extends EventTarget {
     return this.projects.filter((p) => p.clientId === clientId && (includeArchived || !p.archived));
   }
 
-  async addProject({ clientId, name, rate = null, billable = true, budget = null }) {
+  async addProject({ clientId, name, rate = null, billable = true, budget = null, locationId = null }) {
+    if (locationId && !this.location(locationId)) throw new Error('Choose a known work location.');
     const now = Date.now();
     const p = {
-      id: uid(), clientId, name: name.trim(), rate, billable, budget,
+      id: uid(), clientId, name: name.trim(), rate, billable, budget, locationId,
       archived: false, createdAt: now, updatedAt: now,
     };
     await this.#setProjects([...this.projects, p]);
@@ -953,6 +979,7 @@ class Store extends EventTarget {
   }
 
   async updateProject(id, patch) {
+    if (patch.locationId && !this.location(patch.locationId)) throw new Error('Choose a known work location.');
     await this.#setProjects(this.projects.map((p) => (p.id === id ? { ...p, ...patch, updatedAt: stampFor(p) } : p)));
     this.#emit();
   }
@@ -1081,7 +1108,9 @@ class Store extends EventTarget {
     const minimum = invoiced
       ? (Number(entry.lockedMinimum) || 0)
       : this.resolveMinimumMinutes(entry);
-    return Math.max(roundSeconds(entry.seconds, rounding), minimum * 60);
+    const rounded = (seconds) => Math.max(roundSeconds(seconds, rounding), minimum * 60);
+    const offset = entry.timerOffsetSeconds ?? 0;
+    return rounded(offset + entry.seconds) - (offset > 0 ? rounded(offset) : 0);
   }
 
   /**
@@ -1234,13 +1263,16 @@ class Store extends EventTarget {
   async addEntry({
     date, projectId, task = '', notes = '', seconds, billable = true, rate = null,
     startedAt = null, endedAt = null,
+    context = this.workContext(projectId), id = uid(), timerOffsetSeconds = 0, notify = true,
   }) {
     if (!isCivilDate(date)) throw new Error('Choose a real calendar date for the entry');
     const now = Date.now();
     const entry = {
-      id: uid(),
+      id,
       date,
       projectId,
+      ...context,
+      ...(timerOffsetSeconds > 0 ? { timerOffsetSeconds } : {}),
       task: task.trim(),
       notes: notes.trim(),
       seconds: Math.max(0, Math.round(seconds)),
@@ -1259,9 +1291,14 @@ class Store extends EventTarget {
       updatedAt: now,
     };
     const key = monthKeyOf(date);
-    await this.#mutateMonth(key, (entries) => this.#persistMonth(key, [...entries, entry]));
-    this.#emit();
-    return entry;
+    const landed = await this.#mutateMonth(key, async (entries) => {
+      const previous = entries.find((record) => record.id === id);
+      if (previous) return previous;
+      await this.#persistMonth(key, [...entries, entry]);
+      return entry;
+    });
+    if (notify) this.#emit();
+    return landed;
   }
 
   async updateEntry(id, oldDate, patch) {
@@ -1272,7 +1309,9 @@ class Store extends EventTarget {
       // Invoiced entries are billing records: read-only until un-marked
       // (markInvoiced is the only door in or out of that state).
       if (existing.invoicedAt) throw new Error('Entry is invoiced and locked');
-      const next = { ...existing, ...patch, updatedAt: stampFor(existing) };
+      const context = patch.projectId && patch.projectId !== existing.projectId
+        ? this.workContext(patch.projectId) : this.entryContext(existing);
+      const next = { ...existing, ...patch, ...context, updatedAt: stampFor(existing) };
       if (!isCivilDate(next.date)) throw new Error('Choose a real calendar date for the entry');
       if (monthKeyOf(next.date) === oldKey) {
         await this.#persistMonth(oldKey, entries.map((e) => (e.id === id ? next : e)));
@@ -1825,7 +1864,7 @@ class Store extends EventTarget {
        bar and out of the 80%/100% warning, so a retainer could read as
        half spent while it was already over — and then jump when the date
        caught up. Every other range in the app covers its whole period. */
-    const today = isoOf(new Date(now));
+    const today = isoOf(new Date(now), this.workContext(project.id).timeZone);
     const monthKey = monthKeyOf(today);
     const [from, to] = b.period === 'monthly'
       ? [`${monthKey}-01`, monthDays(monthKey).at(-1)]
@@ -1860,7 +1899,8 @@ class Store extends EventTarget {
   }
 
   async startTimer({ projectId, task = '', notes = '', billable = true }) {
-    this.timer = { startedAt: Date.now(), projectId, task: task.trim(), notes, billable };
+    if (this.#timerStop) throw new Error('Wait for the previous timer to finish saving.');
+    this.timer = { id: uid(), startedAt: Date.now(), projectId, task: task.trim(), notes, billable, ...this.workContext(projectId) };
     try {
       await this.#kvSet(KV.timer, this.timer);
     } catch (err) {
@@ -1880,10 +1920,12 @@ class Store extends EventTarget {
   async retagTimer(patch) {
     if (!this.timer) return null;
     const prev = this.timer;
-    const next = { ...prev, ...patch, task: String(patch.task ?? prev.task).trim() };
+    const context = patch.projectId && patch.projectId !== prev.projectId
+      ? this.workContext(patch.projectId) : this.entryContext(prev);
+    const next = { ...prev, ...patch, ...context, task: String(patch.task ?? prev.task).trim() };
     if (patch.startedAt != null) {
       if (next.startedAt > Date.now()) throw new Error('Start time is in the future');
-      if (isoOf(new Date(next.startedAt)) !== isoOf(new Date(prev.startedAt))) {
+      if (isoOf(new Date(next.startedAt), context.timeZone) !== isoOf(new Date(prev.startedAt), context.timeZone)) {
         throw new Error('Start time must stay on the same day');
       }
     }
@@ -1899,46 +1941,56 @@ class Store extends EventTarget {
   }
 
   /**
-   * Stop the running timer and record an entry on the day it started.
+   * Stop the running timer and record each portion on its local work date.
    * Sub-minute accidents still record (1 minute floor) so a tap-tap
    * mistake is visible and deletable rather than silently dropped.
    * `capSeconds` trims a forgotten timer to a sane duration.
    */
   async stopTimer({ capSeconds = null } = {}) {
+    if (this.#timerStop) return null;
     if (!this.timer) return null;
     const t = this.timer;
     const elapsed = this.elapsedSeconds();
-    const seconds = Math.max(60, capSeconds != null ? Math.min(elapsed, capSeconds) : elapsed);
+    const seconds = Math.max(60, Math.floor(capSeconds != null ? Math.min(elapsed, capSeconds) : elapsed));
     // Cleared synchronously so a double-tap cannot record twice, and
     // restored if the entry cannot be written, so tracked time is never
     // thrown away by a network failure.
     this.timer = null;
-    let entry;
+    const promise = this.#recordTimer(t, seconds);
+    this.#timerStop = promise;
     try {
-      entry = await this.addEntry({
-        date: isoOf(new Date(t.startedAt)),
-        projectId: t.projectId,
-        task: t.task,
-        notes: t.notes,
-        seconds,
-        billable: t.billable,
-        // The timer knew exactly when the work started; keep it, and put
-        // the end where the recorded duration actually lands, so the
-        // times can never disagree with the number that gets billed (a
-        // trimmed forgotten timer ends at its trim, not at "now").
-        startedAt: t.startedAt,
-        endedAt: t.startedAt + seconds * 1000,
-      });
+      return await promise;
     } catch (err) {
       this.timer = t;
-      this.#emit();
       throw err;
+    } finally {
+      this.#timerStop = null;
+      this.#emit();
+    }
+  }
+
+  async #recordTimer(timer, seconds) {
+    const context = this.entryContext(timer);
+    const portions = timerPortions(timer.startedAt, seconds, context.timeZone);
+    const id = timer.id ?? `timer-${timer.startedAt}-${timer.projectId}`;
+    const entries = [];
+    for (const portion of portions) {
+      entries.push(await this.addEntry({
+        ...portion, context, id: `${id}-${portion.date}`,
+        timerOffsetSeconds: (portion.startedAt - timer.startedAt) / 1000,
+        notify: false,
+        projectId: timer.projectId, task: timer.task, notes: timer.notes, billable: timer.billable,
+      }));
     }
     // The entry is safe; failing to clear the timer key must not undo
     // that. Worst case the stale key resurrects a running timer on the
     // next load, which is visible and discardable.
     await this.#kvSet(KV.timer, null).catch(() => {});
-    return entry;
+    return entries.length === 1 ? entries[0] : { ...entries[0], seconds, portions: entries };
+  }
+
+  async settleTimerStop() {
+    await this.#timerStop;
   }
 
   async discardTimer() {
@@ -1973,9 +2025,10 @@ class Store extends EventTarget {
    * to one client; `billing` is 'all' | 'billable' | 'nonbillable' |
    * 'unbilled' | 'invoiced'.
    */
-  filterEntries(entries, { query = '', clientId = '', billing = 'all' } = {}) {
+  filterEntries(entries, { query = '', clientId = '', billing = 'all', locationId = '' } = {}) {
     return entries.filter((e) => {
       const project = this.project(e.projectId);
+      if (locationId && this.entryContext(e).locationId !== locationId) return false;
       if (clientId && project?.clientId !== clientId) return false;
       if (billing === 'billable' && !e.billable) return false;
       if (billing === 'nonbillable' && e.billable) return false;
@@ -2113,16 +2166,26 @@ class Store extends EventTarget {
           seen.add(sig);
           // Anchor createdAt to the entry's day so imported history sorts
           // sensibly among itself.
-          const ts = new Date(`${item.date}T12:00:00`).getTime();
+          const context = this.workContext(projectId);
+          const ts = msAt(item.date, '12:00', 0, context.timeZone) ?? Date.now();
+          const inLocation = (instant) => {
+            if (!context.timeZone || !instant) return instant || null;
+            const previousDate = isoOf(new Date(instant));
+            const time = timeValueOf(instant) + ':' + String(new Date(instant).getSeconds()).padStart(2, '0');
+            return msAt(item.date, time, daysApart(item.date, previousDate), context.timeZone);
+          };
+          const startedAt = inLocation(item.startedAt);
+          const endedAt = inLocation(item.endedAt);
           additions.push({
             id: uid(),
             date: item.date,
             projectId,
+            ...context,
             task: (item.task || '').trim(),
             notes: (item.notes || '').trim(),
             seconds: Math.round(item.seconds),
-            startedAt: item.startedAt || null,
-            endedAt: item.endedAt || null,
+            startedAt: startedAt && endedAt ? startedAt : null,
+            endedAt: startedAt && endedAt ? endedAt : null,
             billable: !!item.billable,
             rate: null,
             invoicedAt: null,
