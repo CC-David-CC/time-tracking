@@ -48,7 +48,7 @@ import {workspaceUser,records,files} from './workspace.js';
  */
 
 import { uid, round2, sum, textMatches } from './util.js';
-import { monthKeyOf, monthDays, isoOf, addDays, daysApart, todayISO, roundSeconds, toHours } from './time.js';
+import { monthKeyOf, monthDays, isoOf, isCivilDate, addDays, daysApart, todayISO, roundSeconds, toHours } from './time.js';
 import { offline, isNetworkError } from './offline.js';
 
 /* ---------- effective-dated rates ----------
@@ -1235,6 +1235,7 @@ class Store extends EventTarget {
     date, projectId, task = '', notes = '', seconds, billable = true, rate = null,
     startedAt = null, endedAt = null,
   }) {
+    if (!isCivilDate(date)) throw new Error('Choose a real calendar date for the entry');
     const now = Date.now();
     const entry = {
       id: uid(),
@@ -1272,6 +1273,7 @@ class Store extends EventTarget {
       // (markInvoiced is the only door in or out of that state).
       if (existing.invoicedAt) throw new Error('Entry is invoiced and locked');
       const next = { ...existing, ...patch, updatedAt: stampFor(existing) };
+      if (!isCivilDate(next.date)) throw new Error('Choose a real calendar date for the entry');
       if (monthKeyOf(next.date) === oldKey) {
         await this.#persistMonth(oldKey, entries.map((e) => (e.id === id ? next : e)));
       }
@@ -1498,6 +1500,9 @@ class Store extends EventTarget {
     // never sweep an entry that is already on another invoice.
     const fresh = await this.#entriesByRef(entries || []);
     const targets = fresh.filter((e) => e.billable && !e.invoicedAt);
+    if (targets.some((entry) => this.project(entry.projectId)?.clientId !== clientId)) {
+      throw new Error('An invoice can only include time recorded for its client');
+    }
     const manual = normalizeInvoiceLines(lines);
     // A fixed-fee project has no tracked time to bill, so lines alone are
     // a complete invoice; nothing at all is still nothing.

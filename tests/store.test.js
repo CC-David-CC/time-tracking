@@ -6,6 +6,7 @@ import {
   INVOICE_LOCK_FIELDS, invoiceLocksOf,
 } from '../src/lib/store.js';
 import { sampleDataset, wipeSampleData } from '../src/lib/sample.js';
+import { validateTimesheetRecords } from '../src/lib/project.js';
 import { createPuterMock } from './puter-mock.js';
 
 vi.mock('../src/lib/workspace.js', () => ({
@@ -29,6 +30,33 @@ async function seedProject({ clientRate = 100, projectRate = null, billable = tr
   const project = await store.addProject({ clientId: client.id, name: 'Site', rate: projectRate, billable });
   return { client, project };
 }
+
+describe('editable WebOS timesheet records', () => {
+  it('preserves leap-day entries and rejects impossible dates before moving an entry', async () => {
+    const { project } = await seedProject();
+    const entry = await store.addEntry({ date: '2028-02-29', projectId: project.id, seconds: 3600 });
+    await expect(store.updateEntry(entry.id, entry.date, { date: '2028-02-30' })).rejects.toThrow(/calendar date/);
+    const backup = await store.exportAll();
+    expect(() => validateTimesheetRecords({ backup })).not.toThrow();
+    const damaged = structuredClone(backup);
+    damaged.entries['2028-02'][0].date = '2028-02-30';
+    expect(() => validateTimesheetRecords({ backup: damaged })).toThrow(/entry date/);
+  });
+
+  it('requires a locked entry on the correct date for each invoice link', async () => {
+    const { client, project } = await seedProject();
+    const other = await store.addClient({ name: 'Another fixture client' });
+    const entry = await store.addEntry({ date: '2026-11-29', projectId: project.id, seconds: 3600 });
+    await expect(store.createInvoice({ clientId: other.id, entries: [entry] })).rejects.toThrow(/its client/);
+    const invoice = await store.createInvoice({ clientId: client.id, entries: [entry] });
+    await store.addPayment(invoice.id, { amount: 25, date: '2026-11-30' });
+    const backup = await store.exportAll();
+    expect(() => validateTimesheetRecords({ backup })).not.toThrow();
+    const damaged = structuredClone(backup);
+    damaged.invoices[0].entries[0].date = '2026-11-30';
+    expect(() => validateTimesheetRecords({ backup: damaged })).toThrow(/unavailable or unlocked/);
+  });
+});
 
 describe('init', () => {
   it('starts from defaults on an empty account', () => {

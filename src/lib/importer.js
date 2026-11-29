@@ -5,7 +5,7 @@
  * the import wizard.
  */
 
-import { parseDuration, msAt, timePartOf } from './time.js';
+import { isCivilDate, parseDuration, msAt, timePartOf } from './time.js';
 
 const pad2 = (n) => String(n).padStart(2, '0');
 
@@ -44,9 +44,6 @@ export function detectMapping(headers) {
   return { source, mapping };
 }
 
-const MONTH_LENGTHS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-const isLeapYear = (y) => (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
-
 /**
  * The ISO date a year/month/day triple names, or null when no such day
  * exists. Every date in the app is a local-calendar string, and the rest
@@ -56,10 +53,8 @@ const isLeapYear = (y) => (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
  * outside 1-12 would name a month file nothing ever reads back.
  */
 function isoIfReal(year, month, day) {
-  if (!(month >= 1 && month <= 12) || day < 1) return null;
-  const longest = month === 2 && isLeapYear(year) ? 29 : MONTH_LENGTHS[month - 1];
-  if (day > longest) return null;
-  return `${String(year).padStart(4, '0')}-${pad2(month)}-${pad2(day)}`;
+  const date = `${String(year).padStart(4, '0')}-${pad2(month)}-${pad2(day)}`;
+  return isCivilDate(date) ? date : null;
 }
 
 /**
