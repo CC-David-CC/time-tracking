@@ -5,44 +5,18 @@ import { icon } from '../ui/icons.js';
 import { toast } from '../ui/toast.js';
 import { confirmDialog } from '../ui/modal.js';
 import { applyTheme, currentTheme } from '../ui/theme.js';
-import { field, fieldError, switchField, rateHistoryLine, RATE_ERROR } from '../ui/fields.js';
+import { field, fieldError, rateHistoryLine, RATE_ERROR } from '../ui/fields.js';
 import { store, rateAt, withRateFrom } from '../lib/store.js';
 import { entriesToCSV } from '../lib/csv.js';
 import { wipeSampleData } from '../lib/sample.js';
-import { offline } from '../lib/offline.js';
 import { openOnboarding } from '../ui/onboarding.js';
 import { openImporter } from '../ui/importer.js';
 import { logoURL, prepareLogo } from '../ui/logo.js';
-import { isPuterApp } from '../lib/env.js';
 import {
   CURRENCIES, ROUNDINGS, TERM_DAYS, roundingLabel, termsLabel,
   parseAmount, downloadFile, debounce,
 } from '../lib/util.js';
-import { todayISO, fmtDay } from '../lib/time.js';
-
-/** Confirm-and-sign-out, shared by Settings and the sidebar user block. */
-export async function confirmSignOut() {
-  const pending = store.pendingWrites();
-  const ok = await confirmDialog({
-    title: 'Sign out?',
-    message: pending
-      ? `${pending} change${pending === 1 ? ' has' : 's have'} not synced to your Puter cloud yet and will be lost. The local copy of your data is removed from this device.`
-      : 'Your data stays safe in your Puter account. The local copy is removed from this device.',
-    confirmLabel: 'Sign out',
-    danger: pending > 0,
-  });
-  if (!ok) return;
-  offline.clearAll();
-  puter.auth.signOut();
-  location.reload();
-}
-
-/** "1st", "7th", "15th": the day a monthly reminder starts looking. */
-function ordinal(n) {
-  const rest = n % 100;
-  if (rest >= 11 && rest <= 13) return `${n}th`;
-  return `${n}${['th', 'st', 'nd', 'rd'][n % 10] || 'th'}`;
-}
+import { todayISO } from '../lib/time.js';
 
 /* Wording for a weekly target that will not parse, phrased like the rate
    errors the sheets share. */
@@ -65,16 +39,14 @@ export function settingsView() {
   );
 
   /* --- Account --- */
-  const username = store.user?.username || 'Puter user';
+  const username = store.user?.username || 'Guest';
   root.append(group('Account',
     el('div.user-chip', {},
       el('span.user-avatar', {}, username.charAt(0).toUpperCase()),
       el('div.grow', {},
         el('div.title', {}, username),
-        el('div.sub', {}, 'Synced with your Puter cloud')
+        el('div.sub', {}, 'Current WebOS workspace')
       ),
-      // Inside Puter, the platform owns the session; no sign-out offered.
-      !isPuterApp() && el('button.btn.btn-ghost', { onclick: confirmSignOut }, 'Sign out')
     )
   ));
 
@@ -252,7 +224,7 @@ export function settingsView() {
     placeholder: 'IBAN or account number, BIC\nA PayPal, Wise, or Stripe link\nReference to quote',
   }, store.settings.paymentDetails || ''));
 
-  /* Logo: picked here, stored in the user's own Puter files, and
+  /* Logo: picked here, stored in the open project, and
      snapshotted onto each invoice, so replacing it never touches an
      invoice already issued. Removing it only stops future invoices from
      carrying one, which is why the hint says so out loud. */
@@ -371,81 +343,10 @@ export function settingsView() {
       el('span.field-label', {}, 'Logo'),
       logoBox,
       el('p.field-hint', {},
-        'Stored in your own Puter files and printed in the invoice header at a fixed height. Replacing or removing it leaves invoices you already issued exactly as they were.')
+        'Stored in your timesheet project and printed in the invoice header at a fixed height. Replacing or removing it leaves invoices you already issued exactly as they were.')
     ),
     logoInput
   ));
-
-  /* --- Reminders --- */
-  const longTimer = el('select.select', {
-    onchange: () => save({ longTimerHours: Number(longTimer.value) }),
-  }, [[0, 'Off'], [4, 'After 4 hours'], [8, 'After 8 hours'], [12, 'After 12 hours']].map(([v, label]) =>
-    el('option', { value: v, selected: (Number(store.settings.longTimerHours) || 0) === v }, label)));
-
-  const idleGap = el('select.select', {
-    onchange: () => save({ idleGapMinutes: Number(idleGap.value) }),
-  }, [[0, 'Off'], [5, 'After 5 minutes'], [10, 'After 10 minutes'], [20, 'After 20 minutes'], [30, 'After 30 minutes']].map(([v, label]) =>
-    el('option', { value: v, selected: (Number(store.settings.idleGapMinutes) || 0) === v }, label)));
-
-  const nudge = el('select.select', {
-    onchange: () => save({ dailyNudgeHour: nudge.value === '' ? null : Number(nudge.value) }),
-  },
-    el('option', { value: '', selected: store.settings.dailyNudgeHour == null }, 'Off'),
-    [9, 12, 15, 17].map((h) =>
-      el('option', { value: h, selected: store.settings.dailyNudgeHour === h }, `Weekdays by ${h}:00`))
-  );
-
-  const notify = switchField('System notifications', !!store.settings.notifyNative,
-    { hint: 'Also notify when the app is in the background. Nothing is requested until you turn this on.' });
-  notify.input.addEventListener('change', async () => {
-    if (notify.input.checked) {
-      if (typeof Notification === 'undefined') {
-        toast('Notifications are not supported in this browser', { icon: 'x' });
-        notify.input.checked = false;
-        return;
-      }
-      const perm = await Notification.requestPermission();
-      if (perm !== 'granted') {
-        toast('Notifications are blocked by the browser', { icon: 'x' });
-        notify.input.checked = false;
-        return;
-      }
-    }
-    save({ notifyNative: notify.input.checked });
-  });
-
-  /* The money half of the safeguards: tracked work that never became an
-     invoice. Once a month at most, and never repeated once seen. */
-  const unbilledDay = el('select.select', {
-    onchange: () => save({ unbilledReminderDay: unbilledDay.value === '' ? null : Number(unbilledDay.value) }),
-  },
-    el('option', { value: '', selected: store.settings.unbilledReminderDay == null }, 'Off'),
-    [1, 7, 15, 25].map((d) => el('option', {
-      value: d,
-      selected: Number(store.settings.unbilledReminderDay) === d,
-    }, `Monthly, from the ${ordinal(d)}`))
-  );
-  const unbilledAge = el('select.select', {
-    onchange: () => save({ unbilledAgeDays: Number(unbilledAge.value) }),
-  }, [14, 30, 60, 90].map((d) => el('option', {
-    value: d,
-    selected: (Number(store.settings.unbilledAgeDays) || 30) === d,
-  }, `Older than ${d} days`)));
-
-  if (!import.meta.env.PROD) root.append(group('Reminders',
-    field('Long timer warning', longTimer, { hint: 'Asks whether a timer that runs past this was left on by mistake.' }),
-    field('Away and sleep gaps', idleGap, { hint: 'If this device sleeps or the app closes for this long while a timer runs, asks whether that time really belongs on the bill.' }),
-    field('Daily tracking nudge', nudge, { hint: 'A gentle reminder when nothing is tracked by this hour on a weekday.' }),
-    el('div.form-grid', {},
-      field('Unbilled time reminder', unbilledDay),
-      field('Counts as aging', unbilledAge)
-    ),
-    el('p.field-hint', { style: { marginTop: '-6px' } },
-      'Mentions clients holding tracked time that was never invoiced, once a month at most. The same list is always on Reports \u2192 Invoices.'),
-    notify
-  ));
-
-  /* --- Backups --- */
 
   /* One hardened restore path shared by snapshot rows and the file
      picker: confirm, replace everything, land on a view built from the
@@ -471,76 +372,6 @@ export function settingsView() {
         : 'Restore failed, nothing may have changed', { icon: 'x' });
     }
   }
-
-  const backupInterval = el('select.select', {
-    onchange: () => save({ backupInterval: backupInterval.value }),
-  },
-    el('option', { value: 'off', selected: store.settings.backupInterval === 'off' }, 'Off'),
-    el('option', { value: 'weekly', selected: store.settings.backupInterval !== 'off' && store.settings.backupInterval !== 'monthly' }, 'Weekly'),
-    el('option', { value: 'monthly', selected: store.settings.backupInterval === 'monthly' }, 'Monthly')
-  );
-
-  const prettySize = (n) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
-
-  const backupList = el('div.settings-list');
-  function renderBackups() {
-    clear(backupList);
-    backupList.append(settingsRow('cloud', 'Back up now', 'Save a snapshot to your Puter cloud right away', async () => {
-      try {
-        const b = await store.writeBackup();
-        toast(`Backed up ${prettySize(b.size)}`, { icon: 'cloud' });
-      } catch (err) {
-        console.error(err);
-        toast('Could not back up, check your connection', { icon: 'wifiOff' });
-        return;
-      }
-      renderBackups();
-    }));
-    for (const b of [...store.backups].reverse()) {
-      const read = async () => {
-        try {
-          return await store.readBackup(b.date);
-        } catch (err) {
-          console.error(err);
-          toast('Could not read that backup, check your connection', { icon: 'wifiOff' });
-          return null;
-        }
-      };
-      backupList.append(el('div.backup-row', {},
-        el('span.settings-row-ic', { html: icon('archive', 19, 1.8) }),
-        el('div.grow', {},
-          el('div.title', {}, fmtDay(b.date, { year: true })),
-          el('div.sub', {}, `Snapshot · ${prettySize(b.size)}`)
-        ),
-        el('button.icon-btn', {
-          html: icon('download', 17, 2),
-          'aria-label': `Download the backup from ${fmtDay(b.date, { year: true })}`,
-          title: 'Download',
-          onclick: async () => {
-            const data = await read();
-            if (data) downloadFile(JSON.stringify(data, null, 2), `hourly-backup-${b.date}.json`, 'application/json');
-          },
-        }),
-        el('button.icon-btn', {
-          html: icon('reset', 17, 2),
-          'aria-label': `Restore the backup from ${fmtDay(b.date, { year: true })}`,
-          title: 'Restore',
-          onclick: async () => {
-            const data = await read();
-            if (data) confirmRestore(data);
-          },
-        })
-      ));
-    }
-  }
-  renderBackups();
-
-  if (!import.meta.env.PROD) root.append(group('Backups',
-    field('Automatic backups', backupInterval, {
-      hint: `Saves a full snapshot into your Puter cloud when you open the app, keeping the last 8. Restore or download any of them below.`,
-    }),
-    backupList
-  ));
 
   /* --- Data --- */
 
@@ -623,13 +454,6 @@ export function settingsView() {
   });
 
   if (!import.meta.env.PROD) root.append(group('Your data', dataRows, importInput));
-
-  /* --- About --- */
-  root.append(group('About',
-    el('p.about-text', {},
-      `Hourly stores everything in your own Puter account. Amounts are shown in ${store.settings.currency}. `,
-      'Built with ', el('a', { href: 'https://developer.puter.com', target: '_blank', rel: 'noopener' }, 'Puter'), '.')
-  ));
 
   function group(title, ...children) {
     return el('section.settings-group', {},

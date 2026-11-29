@@ -1,8 +1,14 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { parseCSV } from '../src/lib/csv.js';
 import { detectMapping, parseImportDate, parseImportDuration, rowsToItems } from '../src/lib/importer.js';
 import { createStore } from '../src/lib/store.js';
 import { createPuterMock } from './puter-mock.js';
+
+vi.mock('../src/lib/workspace.js', () => ({
+  records: () => globalThis.hourlyWorkspaceFixture.kv,
+  files: () => globalThis.hourlyWorkspaceFixture.fs,
+  workspaceUser: () => globalThis.hourlyWorkspaceFixture.auth.getUser(),
+}));
 
 describe('parseCSV', () => {
   it('parses quoted fields with commas, quotes, and newlines', () => {
@@ -184,7 +190,7 @@ describe('store.importEntries', () => {
   let store;
 
   beforeEach(async () => {
-    globalThis.puter = createPuterMock();
+    globalThis.hourlyWorkspaceFixture = createPuterMock();
     store = createStore();
     await store.init();
   });

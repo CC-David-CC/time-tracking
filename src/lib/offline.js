@@ -205,25 +205,6 @@ export const offline = {
     return readDirty().length;
   },
 
-  /**
-   * When the Puter SDK itself could not load (offline, uncached), install
-   * a stand-in whose network calls all fail. The store's cache fallbacks
-   * and write queue then serve the whole app from local data.
-   */
-  installStub() {
-    const fail = () => Promise.reject(new TypeError('Offline: Puter is unreachable'));
-    window.puter = {
-      env: 'web',
-      auth: {
-        isSignedIn: () => true,
-        getUser: () => Promise.resolve(meta ? { uuid: meta.uuid, username: meta.username } : null),
-        signIn: fail,
-        signOut: () => {},
-      },
-      kv: { get: fail, set: fail, del: fail },
-      fs: { read: fail, write: fail, mkdir: fail, readdir: fail, delete: fail },
-    };
-  },
 };
 
 /** A transport-level failure (offline/unreachable) vs a real API error. */

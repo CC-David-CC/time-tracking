@@ -1,7 +1,7 @@
 {
   "name": "hourly",
   "version": "1.0.0",
-  "description": "Timesheets and time tracking. Track billable hours by client, project, or task, on Puter.",
+  "description": "Track billable time by client and project in WebOS My files.",
   "type": "module",
   "private": true,
   "scripts": {

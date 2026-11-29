@@ -1,5 +1,11 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createPuterMock } from './puter-mock.js';
+
+vi.mock('../src/lib/workspace.js', () => ({
+  records: () => globalThis.hourlyWorkspaceFixture.kv,
+  files: () => globalThis.hourlyWorkspaceFixture.fs,
+  workspaceUser: () => globalThis.hourlyWorkspaceFixture.auth.getUser(),
+}));
 
 /* offline.js touches localStorage at import time; give Node one first.
    Vitest isolates test files, so this stub never leaks to other suites. */
@@ -50,7 +56,7 @@ beforeEach(async () => {
   offline.clearAll();
   mock = createPuterMock();
   mock.auth.getUser = async () => ({ uuid: 'user-1', username: 'tester' });
-  globalThis.puter = mock;
+  globalThis.hourlyWorkspaceFixture = mock;
   store = createStore();
   await store.init();
 });

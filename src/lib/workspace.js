@@ -1,13 +1,12 @@
-const hosted=import.meta.env?.PROD;
 const values=new Map(),blobs=new Map();
 let owner;
 const localRecords={async get(key){return structuredClone(values.get(key)??null);},async set(key,value){values.set(key,structuredClone(value));}};
 const localFiles={async write(path,data){blobs.set(path,data instanceof Blob?data:new Blob([data]));},
   async read(path){if(!blobs.has(path))throw Object.assign(Error('File not found'),{code:'not_found'});return blobs.get(path);},
   async delete(path){blobs.delete(path);}};
-export const records=()=>hosted?localRecords:globalThis.puter.kv;
-export const files=()=>hosted?localFiles:globalThis.puter.fs;
-export const workspaceUser=()=>hosted?Promise.resolve(owner):globalThis.puter.auth.getUser();
+export const records=()=>localRecords;
+export const files=()=>localFiles;
+export const workspaceUser=()=>Promise.resolve(owner);
 export function setup(identity,doc,images){
   owner={username:identity.displayName,uuid:identity.owner};
   if(!doc)return;
