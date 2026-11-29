@@ -4,6 +4,8 @@ The source is src/time-tracking in HeyPuter/everything at 4942b165249ac1bec41090
 
 The .timesheet project holds the upstream Hourly backup, timer state, every month of editable entries and referenced business or invoice logo bytes. The importer checks month keys, entry dates, durations, unique identifiers and client/project relationships. webos/index.mjs uses the Desktop mount contract. webos/editor.js uses the viewer's mountFramedJsonProject so the upstream cache and timer can only belong to the open file. webos/native.js uses projectAttachments for logos. Project time reporting and invoice preparation stay in this silo. Shared timesheets, notifications and invoice sending are separate candidates. Shifts, Legal Case Management and Invoicing overlap parts of this workflow.
 
+The native document loads the viewer’s project-frame-storage.js before its modules. The host mountFramedJsonProject gives that document private in-memory Web Storage and disables native IndexedDB.
+
 ## Physical phone replay
 
 1. Open Office → Time Tracking and create a test client and a project. Open Timesheet, log 90 minutes on the project with a task description and check the period total.
