@@ -1,0 +1,8 @@
+{
+  "id": "time-tracking",
+  "name": "Time Tracking",
+  "entry": "index.mjs",
+  "extension": ".timesheet",
+  "schema": "time-tracking/1",
+  "scopedStorage": true
+}

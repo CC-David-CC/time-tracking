@@ -432,7 +432,7 @@ export function settingsView() {
     selected: (Number(store.settings.unbilledAgeDays) || 30) === d,
   }, `Older than ${d} days`)));
 
-  root.append(group('Reminders',
+  if (!import.meta.env.PROD) root.append(group('Reminders',
     field('Long timer warning', longTimer, { hint: 'Asks whether a timer that runs past this was left on by mistake.' }),
     field('Away and sleep gaps', idleGap, { hint: 'If this device sleeps or the app closes for this long while a timer runs, asks whether that time really belongs on the bill.' }),
     field('Daily tracking nudge', nudge, { hint: 'A gentle reminder when nothing is tracked by this hour on a weekday.' }),
@@ -535,7 +535,7 @@ export function settingsView() {
   }
   renderBackups();
 
-  root.append(group('Backups',
+  if (!import.meta.env.PROD) root.append(group('Backups',
     field('Automatic backups', backupInterval, {
       hint: `Saves a full snapshot into your Puter cloud when you open the app, keeping the last 8. Restore or download any of them below.`,
     }),
@@ -622,7 +622,7 @@ export function settingsView() {
     },
   });
 
-  root.append(group('Your data', dataRows, importInput));
+  if (!import.meta.env.PROD) root.append(group('Your data', dataRows, importInput));
 
   /* --- About --- */
   root.append(group('About',

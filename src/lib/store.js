@@ -1,3 +1,4 @@
+import {workspaceUser,records,files} from './workspace.js';
 /**
  * Data layer on top of Puter.
  *
@@ -426,7 +427,7 @@ class Store extends EventTarget {
     // served (or flushed) into this one.
     let user = null;
     try {
-      user = await puter.auth.getUser();
+      user = await workspaceUser();
     } catch {
       user = null;
     }
@@ -480,7 +481,7 @@ class Store extends EventTarget {
     }
     let value;
     try {
-      value = await puter.kv.get(key);
+      value = await records().get(key);
     } catch (err) {
       const cached = offline.getKV(key);
       if (cached === undefined) throw err;
@@ -498,7 +499,7 @@ class Store extends EventTarget {
    */
   async #kvReadRemote(key) {
     try {
-      const value = await puter.kv.get(key);
+      const value = await records().get(key);
       // A queued write's only durable copy lives in the mirror. Reading
       // the server for reconciliation must not replace it before the
       // merged write succeeds: a failed sync still needs that payload.
@@ -532,7 +533,7 @@ class Store extends EventTarget {
       }
       const str = payload == null ? null : JSON.stringify(payload);
       try {
-        await puter.kv.set(key, payload);
+        await records().set(key, payload);
       } catch (err) {
         if (!isNetworkError(err) || !offline.setKV(key, str)) throw err;
         offline.markDirty(`kv:${key}`, { replace: key === KV.months && !merge });
@@ -586,7 +587,7 @@ class Store extends EventTarget {
    */
   async #writeMonthFile(key, text, { replace = false } = {}) {
     try {
-      await puter.fs.write(monthPath(key), text, { createMissingParents: true });
+      await files().write(monthPath(key), text, { createMissingParents: true });
     } catch (err) {
       if (!isNetworkError(err) || !offline.setMonth(key, text)) throw err;
       offline.markDirty(`fs:${key}`, { replace });
@@ -718,7 +719,7 @@ class Store extends EventTarget {
     for (const key of keys) {
       let remote;
       try {
-        const blob = await puter.fs.read(monthPath(key));
+        const blob = await files().read(monthPath(key));
         remote = JSON.parse(await blob.text());
       } catch {
         continue; // unreachable or not written yet: nothing to reconcile
@@ -780,7 +781,7 @@ class Store extends EventTarget {
               const remote = await this.#kvReadRemote(key);
               if (Array.isArray(remote)) value = [...new Set([...remote, ...value])].sort();
             }
-            await puter.kv.set(key, value);
+            await records().set(key, value);
             if (key === KV.months) {
               this.months = value;
               offline.setKV(key, JSON.stringify(value));
@@ -824,7 +825,7 @@ class Store extends EventTarget {
             } catch {
               merged = null; // fall through with the mirrored text
             }
-            await puter.fs.write(monthPath(key), payload, { createMissingParents: true });
+            await files().write(monthPath(key), payload, { createMissingParents: true });
             // Landed: what was written is now both this device's copy and
             // its picture of the server.
             if (merged) {
@@ -1130,7 +1131,7 @@ class Store extends EventTarget {
       }
       if (text === undefined) {
         try {
-          const blob = await puter.fs.read(monthPath(key));
+          const blob = await files().read(monthPath(key));
           text = await blob.text();
           offline.setMonth(key, text);
         } catch (err) {
@@ -1187,7 +1188,7 @@ class Store extends EventTarget {
     if (!this.months.includes(key)) return entries;
     let remote;
     try {
-      const blob = await puter.fs.read(monthPath(key));
+      const blob = await files().read(monthPath(key));
       remote = JSON.parse(await blob.text());
     } catch {
       return entries;
@@ -2153,7 +2154,7 @@ class Store extends EventTarget {
     let stamp = Date.now();
     if (this.settings.businessLogo === logoPath(stamp, ext)) stamp += 1;
     const path = logoPath(stamp, ext);
-    await puter.fs.write(path, blob, { createMissingParents: true });
+    await files().write(path, blob, { createMissingParents: true });
     await this.updateSettings({ businessLogo: path });
     return path;
   }
@@ -2167,7 +2168,7 @@ class Store extends EventTarget {
   async readLogo(path) {
     if (!isLogoPath(path)) return null;
     try {
-      const out = await puter.fs.read(path);
+      const out = await files().read(path);
       return out instanceof Blob ? out : null;
     } catch {
       return null;
@@ -2185,7 +2186,7 @@ class Store extends EventTarget {
   async writeBackup(now = Date.now()) {
     const date = isoOf(new Date(now));
     const text = JSON.stringify(await this.exportAll());
-    await puter.fs.write(backupPath(date), text, { createMissingParents: true });
+    await files().write(backupPath(date), text, { createMissingParents: true });
     const entry = { date, size: text.length };
     // A second snapshot on the same day overwrites the same file, so the
     // index keeps one row per day.
@@ -2203,7 +2204,7 @@ class Store extends EventTarget {
     // Delete pruned files only after the index stopped referencing them:
     // a leftover file is harmless, a listed-but-missing one is a scare.
     for (const b of pruned) {
-      await puter.fs.delete(backupPath(b.date)).catch(() => {});
+      await files().delete(backupPath(b.date)).catch(() => {});
     }
     this.#emit();
     return entry;
@@ -2226,7 +2227,7 @@ class Store extends EventTarget {
 
   /** Parsed contents of one stored snapshot. */
   async readBackup(date) {
-    const blob = await puter.fs.read(backupPath(date));
+    const blob = await files().read(backupPath(date));
     return JSON.parse(await blob.text());
   }
 
@@ -2289,7 +2290,7 @@ class Store extends EventTarget {
       this.#monthCache.delete(key);
       offline.setMonth(key, null);
       offline.clearDirty(`fs:${key}`);
-      await puter.fs.delete(monthPath(key)).catch(() => {});
+      await files().delete(monthPath(key)).catch(() => {});
     }
     const settings = (data.settings && typeof data.settings === 'object') ? data.settings : {};
     /* Stamped as a write, not with whatever the file carried. Settings

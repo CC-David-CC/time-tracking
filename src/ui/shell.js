@@ -97,7 +97,7 @@ export function mountShell(appRoot) {
   /* Sample-data banner: always visible while exploring, one-tap wipe. */
   function renderSampleBanner() {
     clear(sampleBanner);
-    if (!store.settings.sampleData) return;
+    if (import.meta.env.PROD || !store.settings.sampleData) return;
     sampleBanner.append(el('div.sample-banner', {},
       el('span.sample-banner-ic', { html: icon('sparkle', 14, 2.2) }),
       el('span.grow', {}, 'Sample data, explore freely, nothing here is yours'),
