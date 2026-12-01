@@ -11,10 +11,10 @@ from uuid import uuid4
 import psycopg
 
 
-def verify(database, start, reference, logo):
+def verify(database, start, reference, logo, *, catalog=False):
     checks = []
     timings = {}
-    if database != 'webos_qa_time_native01':
+    if database != 'webos_qa_time_native01' and not database.startswith('webos_qa_time_catalog'):
         raise ValueError('Use the isolated Time Tracking database')
     with psycopg.connect(dbname=database) as db:
         sql = db.execute
@@ -51,6 +51,10 @@ def verify(database, start, reference, logo):
 
         def save(name, project, prior=None):
             body = json.dumps(project,indent=2,ensure_ascii=False).encode()
+            if catalog:
+                item,_,accepted,digest,size=sql('SELECT * FROM webos_time.save_project(%s,%s,%s,%s)',
+                    (prior[0] if prior else uuid4(),name,revision(prior) if prior else None,body)).fetchone()
+                return item,int(accepted.rsplit('.',1)[1]),digest,size,True
             row = sql('SELECT * FROM webos_files.accept_transfer(%s,%s,%s,%s,%s)',([name],prior[2] if prior else None,
                 body,sha256(body).hexdigest(),revision(prior) if prior else None)).fetchone()
             assert row[4] is True
@@ -60,7 +64,10 @@ def verify(database, start, reference, logo):
             return f'{row[0]}.{row[1]}'
 
         def opened(name, row):
-            body, = sql('SELECT webos_files.open_generated(%s,%s,%s)',([name],*row[:2])).fetchone()
+            if catalog:
+                body, = sql('SELECT body FROM webos_time.open_project(%s,%s)',(row[0],revision(row))).fetchone()
+            else:
+                body, = sql('SELECT webos_files.open_generated(%s,%s,%s)',([name],*row[:2])).fetchone()
             assert sha256(body).hexdigest()==row[2] and len(body)==row[3]
             return json.loads(body)
 
@@ -120,6 +127,9 @@ def verify(database, start, reference, logo):
         with session(manager):
             first=save(filename,start)
             check('The carrier story starter reconstructs',opened(filename,first)==start)
+            if catalog:
+                check('List confirms the saved timesheet ID and revision',
+                    (first[0],filename,revision(first),first[2]) in [r[:4] for r in sql('SELECT * FROM webos_time.list_projects(NULL)')])
             second=save(filename,reference,first)
             check('Both corrected midnight portions regenerate in their own month',opened(filename,second)==reference)
             third=save(filename,rich,second)
@@ -174,7 +184,8 @@ def verify(database, start, reference, logo):
             timings['scaleReopenSeconds']=round(time.monotonic()-start_at,3)
 
         with session(worker):
-            reject('Another enrolled account cannot use the manager revision ID','WF409',lambda:opened(filename,paid))
+            reject('Another enrolled account cannot use the manager revision ID',
+                   'WF404' if catalog else 'WF409',lambda:opened(filename,paid))
             own=save(filename,reference)
             check('Copied filenames and document identifiers remain private to each account',own[0]!=first[0])
         with session(outsider):
@@ -211,49 +222,52 @@ def verify(database, start, reference, logo):
         business=str(uuid4())
         name='Approval.timesheet'
         draft_name='Independent draft.timesheet'
-        def review(team,path,edition,confirm):
-            return sql('SELECT webos_time.review_work(%s,%s,%s,%s)',(team,[path],edition,confirm)).fetchone()[0]
+        def review(team,path,row,confirm):
+            if catalog:
+                return sql('SELECT webos_time.review_catalog_work(%s,%s,%s,%s)',
+                           (team,row[0],revision(row),confirm)).fetchone()[0]
+            return sql('SELECT webos_time.review_work(%s,%s,%s,%s)',(team,[path],revision(row),confirm)).fetchone()[0]
 
         with session(manager):
             sql('SELECT webos_teams.create_business(%s,%s)',(business,'Synthetic carrier review'))
             sql('SELECT webos_teams.set_worker(%s,%s,true)',(business,worker[0]))
             accepted=save(name,reference)
-            preview=review(business,name,revision(accepted),False)
+            preview=review(business,name,accepted,False)
             check('Approval preview identifies the accepted 75 minutes and USD 125',
                 [(x['workDay'],x['workedSeconds'],x['amountCents'],x['currency']) for x in preview['entries']]
                 ==[('2026-12-31',1800,'5000','USD'),('2027-01-01',2700,'7500','USD')])
             check('Reading an approval preview creates no receipt', 'approvedAt' not in preview)
-            receipt=review(business,name,revision(accepted),True)
+            receipt=review(business,name,accepted,True)
             check('Manager signs the exact accepted File revision and emits two events',
                 receipt['approvedBy']==manager[0] and receipt['revision']==revision(accepted)
                 and len({x['eventId'] for x in receipt['entries']})==2)
-            check('An approval retry returns the identical receipt',review(business,name,revision(accepted),True)==receipt)
+            check('An approval retry returns the identical receipt',review(business,name,accepted,True)==receipt)
             duplicate=save('Duplicate.timesheet',reference)
             reject('A Save As copy cannot create a new approval origin in this business','WF409',
-                lambda:review(business,'Duplicate.timesheet',revision(duplicate),True))
+                lambda:review(business,'Duplicate.timesheet',duplicate,True))
             corrected=deepcopy(reference)
             row=month(corrected)[0]
             row.update(seconds=3600,endedAt=row['startedAt']+3600000)
             newer=save(name,corrected,accepted)
             reject('A manager cannot approve against a stale source revision','WF409',
-                lambda:review(business,name,revision(accepted),True))
-            correction=review(business,name,revision(newer),True)
+                lambda:review(business,name,accepted,True))
+            correction=review(business,name,newer,True)
             check('A correction emits just the USD 25 arithmetic difference',
                 [(x['amountCents'],x['deltaCents']) for x in correction['entries']]==[('10000','2500')])
             unchanged=deepcopy(corrected)
             month(unchanged)[0]['notes']='No financial terms changed.'
             noted=save(name,unchanged,newer)
-            check('A note-only change publishes no billing event',review(business,name,revision(noted),True)['entries']==[])
+            check('A note-only change publishes no billing event',review(business,name,noted,True)['entries']==[])
             removed=deepcopy(unchanged)
             month(removed).clear()
             ending=save(name,removed,noted)
-            reversal=review(business,name,revision(ending),True)
+            reversal=review(business,name,ending,True)
             check('Removing previously approved work keeps its history and posts a compensating event',
                 [(x['amountCents'],x['deltaCents']) for x in reversal['entries']]==[('0','-10000')])
         with session(worker):
             entry=save(draft_name,reference)
             reject('An enrolled worker cannot approve a working file for the manager business','42501',
-                lambda:review(business,draft_name,revision(entry),True))
+                lambda:review(business,draft_name,entry,True))
         check('Four approval events point to four distinct pending outbox rows',sql("""
             SELECT count(*),count(DISTINCT o.event_id) FROM webos_time.work_event e
             JOIN webos_time.billing_outbox o USING(event_id) WHERE e.owner_subject=%s AND e.item=%s

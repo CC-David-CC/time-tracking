@@ -1,0 +1,122 @@
+BEGIN;
+
+CREATE FUNCTION webos_time.list_projects(after_id uuid)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_files.list_app_projects('time-tracking/1-json-1',after_id);
+$$;
+
+CREATE FUNCTION webos_time.open_project(project_id uuid,expected text)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint,body bytea)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_files.open_app_project('time-tracking/1-json-1',project_id,expected);
+$$;
+
+CREATE FUNCTION webos_time.save_project(project_id uuid,project_title text,expected text,body bytea)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE saved record;
+BEGIN
+    SELECT * INTO STRICT saved FROM webos_files.save_app_project('time-tracking/1-json-1',project_id,project_title,expected,body);
+    IF saved.size>134217728 THEN
+        RAISE EXCEPTION 'The accepted project exceeds 128 MiB' USING ERRCODE='22023';
+    END IF;
+    RETURN QUERY SELECT saved.id,saved.title,saved.revision,saved.digest,saved.size;
+END;
+$$;
+
+CREATE FUNCTION webos_time.review_project_work(team uuid,names text[],item_id uuid,expected text,confirm boolean) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog SET jit=off AS $$
+DECLARE actor text:=webos_teams.document_actor('time-tracking','replace'); file record; new_key text;
+    old webos_time.approval_book; results jsonb; proposed jsonb; signed webos_time.approval;
+BEGIN
+    IF confirm IS NULL OR actor IS DISTINCT FROM webos_teams.manager(team) THEN
+        RAISE EXCEPTION 'A timesheet manager is required' USING ERRCODE='42501';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF num_nonnulls(names,item_id)<>1 THEN
+        RAISE EXCEPTION 'Choose one saved timesheet' USING ERRCODE='22023';
+    END IF;
+    IF item_id IS NULL THEN
+        SELECT * INTO file FROM webos_files.file_info(names);
+    ELSE
+        PERFORM webos_files.require_app_project('time-tracking/1-json-1','read');
+        SELECT * INTO file FROM webos_files.current_app_project p
+        WHERE (p.subject,p.id,p.codec)=(actor,item_id,'time-tracking/1-json-1');
+        IF NOT FOUND THEN RAISE EXCEPTION 'Timesheet unavailable' USING ERRCODE='WF404'; END IF;
+    END IF;
+    IF file.id IS NULL OR file.id::text||'.'||file.ordinal IS DISTINCT FROM expected THEN
+        RAISE EXCEPTION 'Reopen the latest accepted timesheet before review' USING ERRCODE='WF409';
+    END IF;
+    new_key:=webos_teams.native_key('time-tracking',actor,file.id,file.ordinal);
+    IF new_key IS NULL OR EXISTS(SELECT FROM webos_teams.working_copy w WHERE (w.worker,w.item)=(actor,file.id)) THEN
+        RAISE EXCEPTION 'Review requires the original manager-owned timesheet' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO old FROM webos_time.approval_book a WHERE (a.owner_subject,a.item)=(actor,file.id);
+    IF (old.business IS NOT NULL AND old.business<>team)
+        OR EXISTS(SELECT FROM webos_time.approval_book a WHERE (a.business,a.document_key)=(team,new_key)
+            AND (a.owner_subject,a.item)<>(actor,file.id)) THEN
+        RAISE EXCEPTION 'This timesheet already has an approval origin' USING ERRCODE='WF409';
+    END IF;
+    -- If Files has already bound the project to a team, match that business.
+    IF EXISTS(SELECT FROM webos_teams.project p WHERE (p.owner_subject,p.item)=(actor,file.id) AND p.business<>team) THEN
+        RAISE EXCEPTION 'Timesheet belongs to a different business' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO signed FROM webos_time.approval a WHERE (a.owner_subject,a.item,a.ordinal)=(actor,file.id,file.ordinal);
+    IF signed.approved_at IS NOT NULL THEN
+        SELECT jsonb_agg(jsonb_build_object('entryId',split_part(e.entry_key,':',2),'workDay',e.work_day,
+            'workedSeconds',e.worked_seconds,'billableSeconds',e.billable_seconds,'currency',e.currency,
+            'amountCents',e.amount_cents::text,'deltaCents',(e.amount_cents-coalesce(prior.amount_cents,0))::text,
+            'eventId',e.event_id,'rate',e.hourly_rate::text) ORDER BY e.work_day,e.entry_key)
+        INTO results FROM webos_time.work_event e LEFT JOIN webos_time.work_event prior
+          ON (prior.owner_subject,prior.item,prior.entry_key,prior.sequence)=(e.owner_subject,e.item,e.entry_key,e.prior_sequence)
+        WHERE (e.owner_subject,e.item,e.approved_edition)=(actor,file.id,file.ordinal);
+        RETURN jsonb_build_object('revision',expected,'approvedBy',signed.approved_by,'approvedAt',signed.approved_at,
+            'entries',coalesce(results,'[]'));
+    END IF;
+    SELECT coalesce(jsonb_agg(to_jsonb(delta)),'[]') INTO proposed FROM webos_time.review_delta(actor,file.id,file.ordinal) delta;
+    IF EXISTS(SELECT FROM jsonb_to_recordset(proposed) p(prior_currency text,currency text)
+            WHERE p.prior_currency IS NOT NULL AND p.prior_currency<>p.currency) THEN
+        RAISE EXCEPTION 'Reverse existing approval before changing its currency' USING ERRCODE='22023';
+    END IF;
+    IF NOT confirm OR proposed='[]' THEN
+        SELECT jsonb_agg(jsonb_build_object('entryId',split_part(p.entry_key,':',2),'workDay',p.work_day,
+            'workedSeconds',p.worked_seconds,'billableSeconds',p.billable_seconds,'currency',p.currency,
+            'amountCents',p.amount_cents::text,'deltaCents',(p.amount_cents-p.prior_amount)::text,
+            'rate',p.hourly_rate::text) ORDER BY p.work_day,p.entry_key)
+        INTO results FROM jsonb_to_recordset(proposed) p(entry_key text,work_day date,worked_seconds bigint,
+            billable_seconds bigint,currency text,amount_cents bigint,prior_amount bigint,hourly_rate numeric);
+        RETURN jsonb_build_object('revision',expected,'entries',coalesce(results,'[]'));
+    END IF;
+    INSERT INTO webos_time.approval_book VALUES(team,new_key,actor,file.id) ON CONFLICT(owner_subject,item) DO NOTHING;
+    INSERT INTO webos_time.approval(owner_subject,item,ordinal,approved_by) VALUES(actor,file.id,file.ordinal,actor);
+    WITH written AS (
+        INSERT INTO webos_time.work_event(owner_subject,item,entry_key,sequence,approved_edition,client_key,project_key,
+                work_day,worked_seconds,billable_seconds,currency,hourly_rate,amount_cents)
+        SELECT actor,file.id,p.entry_key,p.sequence,file.ordinal,p.client_key,p.project_key,p.work_day,
+            p.worked_seconds,p.billable_seconds,p.currency,p.hourly_rate,p.amount_cents
+        FROM jsonb_to_recordset(proposed) p(entry_key text,sequence integer,client_key text,project_key text,
+            work_day date,worked_seconds bigint,billable_seconds bigint,currency text,hourly_rate numeric,amount_cents bigint)
+        RETURNING event_id
+    )
+    INSERT INTO webos_time.billing_outbox(event_id) SELECT w.event_id FROM written w;
+    RETURN webos_time.review_project_work(team,names,item_id,expected,false);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION webos_time.review_work(team uuid,names text[],expected text,confirm boolean) RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_time.review_project_work(team,names,NULL,expected,confirm);
+$$;
+
+CREATE FUNCTION webos_time.review_catalog_work(team uuid,item_id uuid,expected text,confirm boolean) RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_time.review_project_work(team,NULL,item_id,expected,confirm);
+$$;
+
+REVOKE ALL ON FUNCTION webos_time.review_project_work(uuid,text[],uuid,text,boolean),
+    webos_time.review_catalog_work(uuid,uuid,text,boolean),webos_time.list_projects(uuid),
+    webos_time.open_project(uuid,text),webos_time.save_project(uuid,text,text,bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_time.review_catalog_work(uuid,uuid,text,boolean),webos_time.list_projects(uuid),
+    webos_time.open_project(uuid,text),webos_time.save_project(uuid,text,text,bytea) TO :"files_role";
+COMMIT;

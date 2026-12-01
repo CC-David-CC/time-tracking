@@ -1,5 +1,7 @@
-import {mountBinaryStudio} from './binary-studio.mjs';
+import {createAppProjectStore,mountBinaryStudio} from './binary-studio.mjs';
 import manifest from './app.json' with {type:'json'};
+
+const projectStore=createAppProjectStore({resource:manifest.id,name:manifest.name,maxBytes:128*1024*1024});
 
 function element(tag, text) {
   const node=document.createElement(tag);
@@ -69,10 +71,11 @@ function installWorkReview(view, context, signal) {
     const close=button('Close',()=>dialog.close());
     const preview=button('Preview accepted work',()=>run(async()=>{
       const binding=view.inspect();
-      if (binding.dirty || !binding.path || !binding.acceptedRevision) {
+      if (binding.dirty || !(binding.path || binding.project) || !binding.acceptedRevision) {
         throw Error('Save or reopen the accepted timesheet to review it.');
       }
-      const fields={business:business.value,path:binding.path,revision:binding.acceptedRevision};
+      const selector=binding.project ? {project:binding.project} : {path:binding.path};
+      const fields={business:business.value,...selector,revision:binding.acceptedRevision};
       const result=await request('review-work',fields);
       render(result);
       quoted=result.entries.length && !result.approvedAt ? fields : null;
@@ -80,7 +83,8 @@ function installWorkReview(view, context, signal) {
     const approve=button('Approve accepted work',()=>run(async()=>{
       const binding=view.inspect();
       const fields=quoted;
-      if (!fields || binding.dirty || binding.path!==fields.path || binding.acceptedRevision!==fields.revision) {
+      if (!fields || binding.dirty || (binding.path??null)!==(fields.path??null) ||
+          (binding.project??null)!==(fields.project??null) || binding.acceptedRevision!==fields.revision) {
         throw Error('Preview the current accepted revision before approving.');
       }
       const result=await request('approve-work',fields);
@@ -111,7 +115,7 @@ function installWorkReview(view, context, signal) {
         if (dialog.open && error.name!=='AbortError') {
           quoted=null;
           details.replaceChildren();
-          summary.textContent=error.status===409 ? 'The file revision or its approval origin changed.' : error.message;
+          summary.textContent=error.status===409 ? 'The timesheet revision or its approval origin changed.' : error.message;
         }
       } finally { busy=false; controlsUpdated(); }
     }
@@ -141,7 +145,7 @@ function installWorkReview(view, context, signal) {
 export function mount(host) {
   const view=mountBinaryStudio(host, {
     name:manifest.name,extension:manifest.extension,openExtensions:[manifest.extension],
-    browserSession:true,scopedStorage:true,
+    browserSession:true,scopedStorage:true,projectStore,
   });
   if (host.session().public.kind!=='registered') return view;
   const controller=new AbortController();
