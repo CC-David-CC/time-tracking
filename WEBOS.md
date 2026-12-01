@@ -2,7 +2,9 @@
 
 The source is src/time-tracking in HeyPuter/everything at 4942b165249ac1bec4109063cee242824877309e. The original dependency lock, MIT license and third-party notices accompany the checkout. Run npm ci, npm test -- --maxWorkers=2 --testTimeout=30000 and npm run build.
 
-The .timesheet project holds the upstream Hourly backup, timer state, every month of editable entries and referenced business or invoice logo bytes. The importer checks month keys, entry dates, durations, unique identifiers and client/project relationships. webos/index.mjs uses the Desktop mount contract. webos/editor.js uses the viewer's mountFramedJsonProject so the upstream cache and timer can only belong to the open file. webos/native.js uses projectAttachments for logos. Project time reporting and invoice preparation stay in this silo. Shared timesheets, notifications and invoice sending are separate candidates. Shifts, Legal Case Management and Invoicing overlap parts of this workflow.
+The .timesheet project holds the upstream Hourly backup, timer state, every month of editable entries and referenced business or invoice logo bytes. The PostgreSQL preview validates these records and generates the editable form from the accepted revision. webos/index.mjs uses the Desktop mount contract. webos/editor.js uses the viewer's mountFramedJsonProject so the cache and timer belong to the open file. webos/native.js uses projectAttachments for logos. Team projects shares a saved timesheet with scoped read and edit grants. The manager's **Review work** control records an approval and its pending billing events in one transaction. [Storage and approval workflow](server/POSTGRES.md)
+
+Time reporting and manual local invoice preparation stay in this silo. Shifts and Legal Case Management use different date and approval workflows. Invoicing remains the planned destination for the pending business events. Notifications and sending invoices are separate service candidates.
 
 The native document loads the viewer’s project-frame-storage.js before its modules. The host mountFramedJsonProject gives that document private in-memory Web Storage and disables native IndexedDB.
 

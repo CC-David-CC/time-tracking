@@ -4,5 +4,7 @@
   "entry": "index.mjs",
   "extension": ".timesheet",
   "schema": "time-tracking/1",
-  "scopedStorage": true
+  "scopedStorage": true,
+  "teamProjects": true,
+  "teamProjectHint": "Sharing includes the saved timesheet\u2019s clients, rates, invoices and work history."
 }

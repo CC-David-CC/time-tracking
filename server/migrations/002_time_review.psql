@@ -1,0 +1,161 @@
+BEGIN;
+
+-- The same portable book cannot acquire two approval origins in one business.
+CREATE TABLE webos_time.approval_book (
+    business uuid NOT NULL REFERENCES webos_teams.business,
+    document_key text NOT NULL,
+    owner_subject text, item uuid,
+    PRIMARY KEY(owner_subject,item),
+    UNIQUE(business,document_key),
+    FOREIGN KEY(owner_subject,item) REFERENCES webos_files.item
+);
+CREATE TABLE webos_time.approval (
+    owner_subject text, item uuid, ordinal bigint,
+    approved_by text NOT NULL REFERENCES webos_identity.subject, approved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(owner_subject,item,ordinal),
+    FOREIGN KEY(owner_subject,item) REFERENCES webos_time.approval_book,
+    FOREIGN KEY(owner_subject,item,ordinal) REFERENCES webos_files.revision(subject,id,ordinal),
+    CHECK(approved_by=owner_subject)
+);
+CREATE TABLE webos_time.work_event (
+    owner_subject text, item uuid, entry_key text, sequence integer,
+    prior_sequence integer GENERATED ALWAYS AS (nullif(sequence-1,0)) STORED,
+    approved_edition bigint NOT NULL, event_id uuid NOT NULL DEFAULT gen_random_uuid(),
+    client_key text NOT NULL, project_key text NOT NULL, work_day date NOT NULL,
+    worked_seconds bigint NOT NULL CHECK(worked_seconds>=0),
+    billable_seconds bigint NOT NULL CHECK(billable_seconds>=0),
+    currency text NOT NULL CHECK(currency ~ '^[A-Z]{3}$'),
+    hourly_rate numeric NOT NULL CHECK(hourly_rate>=0),
+    amount_cents bigint NOT NULL CHECK(amount_cents>=0),
+    PRIMARY KEY(owner_subject,item,entry_key,sequence), UNIQUE(event_id),
+    UNIQUE(owner_subject,item,entry_key,approved_edition),
+    FOREIGN KEY(owner_subject,item,approved_edition) REFERENCES webos_time.approval,
+    FOREIGN KEY(owner_subject,item,entry_key,prior_sequence) REFERENCES webos_time.work_event(owner_subject,item,entry_key,sequence),
+    FOREIGN KEY(owner_subject,item,entry_key) REFERENCES webos_time.record_key,
+    FOREIGN KEY(owner_subject,item,client_key) REFERENCES webos_time.record_key,
+    FOREIGN KEY(owner_subject,item,project_key) REFERENCES webos_time.record_key,
+    CHECK(sequence>=1)
+);
+CREATE TABLE webos_time.billing_outbox (
+    event_id uuid PRIMARY KEY REFERENCES webos_time.work_event(event_id),
+    enqueued_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+ALTER TABLE webos_time.approval_book ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_time.approval ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_time.work_event ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_time.billing_outbox ENABLE ROW LEVEL SECURITY;
+
+-- Current work and previous decisions are separate. A later removal or
+-- correction can generate a compensating record without editing the first.
+CREATE FUNCTION webos_time.review_delta(who text,file_id uuid,edition bigint)
+RETURNS TABLE(entry_key text, sequence integer, client_key text, project_key text, work_day date, worked_seconds bigint,
+    billable_seconds bigint,currency text,hourly_rate numeric,amount_cents bigint,prior_amount bigint,
+    prior_currency text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH data AS MATERIALIZED (SELECT webos_time.read_native(who,file_id,edition) AS doc),
+    records AS MATERIALIZED(
+        SELECT r.* FROM data d CROSS JOIN LATERAL webos_time.input_records(d.doc) r
+    ), work AS MATERIALIZED (
+        SELECT e.native_key AS entry,p.native_key AS project,c.native_key AS client,
+            webos_time.civil_day(e.body->>'date') AS day,(e.body->>'seconds')::bigint AS worked,
+            t.billable_seconds AS billable,t.currency,t.rate,(t.amount*100)::bigint AS amount,
+            e.body->>'invoicedAt' IS NOT NULL AS invoiced,e.body->'billable'='true' AS enabled
+        FROM records e JOIN records p ON p.native_key='projects:'||(e.body->>'projectId')
+        JOIN records c ON c.native_key='clients:'||(p.body->>'clientId')
+        JOIN records s ON s.native_key='@settings'
+        CROSS JOIN LATERAL webos_time.terms(e.body,p.body,c.body,s.body) t
+        WHERE starts_with(e.native_key,'entries:')
+    ), heads AS MATERIALIZED (
+        SELECT DISTINCT ON(e.entry_key) e.* FROM webos_time.work_event e
+        WHERE (e.owner_subject,e.item)=(who,file_id) ORDER BY e.entry_key,e.sequence DESC
+    ), staged AS (
+        SELECT coalesce(w.entry,h.entry_key) AS entry,coalesce(h.sequence,0)+1 AS sequence,
+            coalesce(w.client,h.client_key) AS client,coalesce(w.project,h.project_key) AS project,coalesce(w.day,h.work_day) AS day,
+            CASE WHEN w.enabled THEN w.worked ELSE 0 END AS worked,CASE WHEN w.enabled THEN w.billable ELSE 0 END AS billable,
+            coalesce(w.currency,h.currency) AS currency,coalesce(w.rate,h.hourly_rate) AS rate,
+            CASE WHEN w.enabled THEN w.amount ELSE 0 END AS amount,h
+        FROM work w FULL JOIN heads h ON h.entry_key=w.entry
+        WHERE NOT coalesce(w.invoiced,false)
+            AND ((w.enabled AND w.worked>0) OR h.entry_key IS NOT NULL)
+    )
+    SELECT s.entry,s.sequence,s.client,s.project,s.day,s.worked,s.billable,s.currency,s.rate,s.amount,
+        coalesce((s.h).amount_cents,0),(s.h).currency
+    FROM staged s WHERE s.sequence=1 OR (s.client,s.project,s.day,s.worked,s.billable,s.currency,s.rate,s.amount)
+        IS DISTINCT FROM ((s.h).client_key,(s.h).project_key,(s.h).work_day,(s.h).worked_seconds,
+            (s.h).billable_seconds,(s.h).currency,(s.h).hourly_rate,(s.h).amount_cents)
+$$;
+
+CREATE FUNCTION webos_time.review_work(team uuid,names text[],expected text,confirm boolean) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE actor text:=webos_teams.document_actor('time-tracking','replace'); file record; new_key text;
+    old webos_time.approval_book; results jsonb; proposed jsonb; signed webos_time.approval;
+BEGIN
+    IF confirm IS NULL OR actor IS DISTINCT FROM webos_teams.manager(team) THEN
+        RAISE EXCEPTION 'A timesheet manager is required' USING ERRCODE='42501';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO file FROM webos_files.file_info(names);
+    IF file.id IS NULL OR file.id::text||'.'||file.ordinal IS DISTINCT FROM expected THEN
+        RAISE EXCEPTION 'Reopen the latest accepted timesheet before review' USING ERRCODE='WF409';
+    END IF;
+    new_key:=webos_teams.native_key('time-tracking',actor,file.id,file.ordinal);
+    IF new_key IS NULL OR EXISTS(SELECT FROM webos_teams.working_copy w WHERE (w.worker,w.item)=(actor,file.id)) THEN
+        RAISE EXCEPTION 'Review requires the original manager-owned timesheet' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO old FROM webos_time.approval_book a WHERE (a.owner_subject,a.item)=(actor,file.id);
+    IF (old.business IS NOT NULL AND old.business<>team)
+        OR EXISTS(SELECT FROM webos_time.approval_book a WHERE (a.business,a.document_key)=(team,new_key)
+            AND (a.owner_subject,a.item)<>(actor,file.id)) THEN
+        RAISE EXCEPTION 'This timesheet already has an approval origin' USING ERRCODE='WF409';
+    END IF;
+    -- If Files has already bound the project to a team, match that business.
+    IF EXISTS(SELECT FROM webos_teams.project p WHERE (p.owner_subject,p.item)=(actor,file.id) AND p.business<>team) THEN
+        RAISE EXCEPTION 'Timesheet belongs to a different business' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO signed FROM webos_time.approval a WHERE (a.owner_subject,a.item,a.ordinal)=(actor,file.id,file.ordinal);
+    IF signed.approved_at IS NOT NULL THEN
+        SELECT jsonb_agg(jsonb_build_object('entryId',split_part(e.entry_key,':',2),'workDay',e.work_day,
+            'workedSeconds',e.worked_seconds,'billableSeconds',e.billable_seconds,'currency',e.currency,
+            'amountCents',e.amount_cents::text,'deltaCents',(e.amount_cents-coalesce(prior.amount_cents,0))::text,
+            'eventId',e.event_id,'rate',e.hourly_rate::text) ORDER BY e.work_day,e.entry_key)
+        INTO results FROM webos_time.work_event e LEFT JOIN webos_time.work_event prior
+          ON (prior.owner_subject,prior.item,prior.entry_key,prior.sequence)=(e.owner_subject,e.item,e.entry_key,e.prior_sequence)
+        WHERE (e.owner_subject,e.item,e.approved_edition)=(actor,file.id,file.ordinal);
+        RETURN jsonb_build_object('revision',expected,'approvedBy',signed.approved_by,'approvedAt',signed.approved_at,
+            'entries',coalesce(results,'[]'));
+    END IF;
+    SELECT coalesce(jsonb_agg(to_jsonb(delta)),'[]') INTO proposed FROM webos_time.review_delta(actor,file.id,file.ordinal) delta;
+    IF EXISTS(SELECT FROM jsonb_to_recordset(proposed) p(prior_currency text,currency text)
+            WHERE p.prior_currency IS NOT NULL AND p.prior_currency<>p.currency) THEN
+        RAISE EXCEPTION 'Reverse existing approval before changing its currency' USING ERRCODE='22023';
+    END IF;
+    IF NOT confirm OR proposed='[]' THEN
+        SELECT jsonb_agg(jsonb_build_object('entryId',split_part(p.entry_key,':',2),'workDay',p.work_day,
+            'workedSeconds',p.worked_seconds,'billableSeconds',p.billable_seconds,'currency',p.currency,
+            'amountCents',p.amount_cents::text,'deltaCents',(p.amount_cents-p.prior_amount)::text,
+            'rate',p.hourly_rate::text) ORDER BY p.work_day,p.entry_key)
+        INTO results FROM jsonb_to_recordset(proposed) p(entry_key text,work_day date,worked_seconds bigint,
+            billable_seconds bigint,currency text,amount_cents bigint,prior_amount bigint,hourly_rate numeric);
+        RETURN jsonb_build_object('revision',expected,'entries',coalesce(results,'[]'));
+    END IF;
+    INSERT INTO webos_time.approval_book VALUES(team,new_key,actor,file.id) ON CONFLICT(owner_subject,item) DO NOTHING;
+    INSERT INTO webos_time.approval(owner_subject,item,ordinal,approved_by) VALUES(actor,file.id,file.ordinal,actor);
+    WITH written AS (
+        INSERT INTO webos_time.work_event(owner_subject,item,entry_key,sequence,approved_edition,client_key,project_key,
+                work_day,worked_seconds,billable_seconds,currency,hourly_rate,amount_cents)
+        SELECT actor,file.id,p.entry_key,p.sequence,file.ordinal,p.client_key,p.project_key,p.work_day,
+            p.worked_seconds,p.billable_seconds,p.currency,p.hourly_rate,p.amount_cents
+        FROM jsonb_to_recordset(proposed) p(entry_key text,sequence integer,client_key text,project_key text,
+            work_day date,worked_seconds bigint,billable_seconds bigint,currency text,hourly_rate numeric,amount_cents bigint)
+        RETURNING event_id
+    )
+    INSERT INTO webos_time.billing_outbox(event_id) SELECT w.event_id FROM written w;
+    RETURN webos_time.review_work(team,names,expected,false);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION webos_time.review_delta(text,uuid,bigint),webos_time.review_work(uuid,text[],text,boolean) FROM PUBLIC;
+GRANT USAGE ON SCHEMA webos_time TO :"files_role";
+GRANT EXECUTE ON FUNCTION webos_time.review_work(uuid,text[],text,boolean) TO :"files_role";
+COMMIT;
