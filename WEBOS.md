@@ -8,6 +8,8 @@ Time reporting and manual local invoice preparation stay in this silo. Shifts an
 
 The native document loads the viewer’s project-frame-storage.js before its modules. The host mountFramedJsonProject gives that document private in-memory Web Storage and disables native IndexedDB.
 
+Account retirement keeps the exact editions for approved time, corrections, issued local invoices, receipts and recorded voids. Cleanup removes private drafts, unreferenced logo bytes and unused billing setup. Active members with an explicit project read grant can reopen the archived timesheet. An approval or billing route alone leaves the private timesheet closed. Billing events retain their existing delivery status through cleanup.
+
 ## Physical phone replay
 
 1. Open Office → Time Tracking and create a test client and a project. Open Timesheet, log 90 minutes on the project with a task description and check the period total.

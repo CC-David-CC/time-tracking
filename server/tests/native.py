@@ -11,14 +11,25 @@ from uuid import uuid4
 import psycopg
 
 
-def verify(database, start, reference, logo, *, catalog=False):
+def verify(database, start, reference, logo, *, catalog=False, retirement=False, migrations=(), billing_fixture=None):
     checks = []
     timings = {}
-    if database != 'webos_qa_time_native01' and not database.startswith('webos_qa_time_catalog'):
+    if retirement:
+        expected,count = ('webos_qa_retired_shifts_package01',231) if migrations else ('webos_qa_retired_time_package01',234)
+        if database!=expected or billing_fixture is None:
+            raise ValueError('Use the isolated Time Tracking retirement restore and billing fixture')
+    elif database != 'webos_qa_time_native01' and not database.startswith('webos_qa_time_catalog'):
         raise ValueError('Use the isolated Time Tracking database')
     with psycopg.connect(dbname=database) as db:
         sql = db.execute
         sql("SET LOCAL statement_timeout='45s'")
+        if retirement:
+            assert sql('SELECT count(*) FROM webos_release.migration').fetchone()==(count,)
+            if migrations:
+                sql('SET LOCAL ROLE webos_live_migrator')
+                for migration in migrations:
+                    sql(migration)
+                sql('RESET ROLE')
         epochs = sql('SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t CROSS JOIN webos_files.admission_authority a').fetchone()
 
         def check(label, matched):
@@ -38,13 +49,13 @@ def verify(database, start, reference, logo, *, catalog=False):
             return who,sid,x,y,*epochs
 
         @contextmanager
-        def session(identity):
+        def session(identity, ready=True):
             with db.transaction():
                 sql('SET LOCAL ROLE webos_live_files')
                 assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
                 for name,value in zip(('subject','session','key_x','key_y','tree_epoch','admission_epoch'),identity,strict=True):
                     sql('SELECT set_config(%s,%s,true)',('webos_files.'+name,value))
-                if sql('SELECT webos_files.open_home()').fetchone()==('pending',):
+                if ready and sql('SELECT webos_files.open_home()').fetchone()==('pending',):
                     sql("SELECT webos_files.finish_tree_home(ARRAY['Documents'])")
                 yield
                 sql('RESET ROLE')
@@ -188,8 +199,12 @@ def verify(database, start, reference, logo, *, catalog=False):
                    'WF404' if catalog else 'WF409',lambda:opened(filename,paid))
             own=save(filename,reference)
             check('Copied filenames and document identifiers remain private to each account',own[0]!=first[0])
+        if retirement:
+            sql("DELETE FROM webos_files.released_app WHERE app='time-tracking'")
         with session(outsider):
             reject('Accounts outside the preview cannot upload a timesheet','42501',lambda:save(filename,start))
+        if retirement:
+            sql("INSERT INTO webos_files.released_app VALUES('time-tracking')")
 
         check('The one-field edit changes one fact and no order rows',sql("""
             SELECT (SELECT count(*) FROM webos_time.field_fact WHERE subject=%s AND item=%s AND since=4),
@@ -272,6 +287,169 @@ def verify(database, start, reference, logo, *, catalog=False):
             SELECT count(*),count(DISTINCT o.event_id) FROM webos_time.work_event e
             JOIN webos_time.billing_outbox o USING(event_id) WHERE e.owner_subject=%s AND e.item=%s
             """,(manager[0],accepted[0])).fetchone()==(4,4))
+        if retirement:
+            def one(query,*params):
+                return sql(query,params).fetchone()[0]
+
+            def purge():
+                with db.transaction():
+                    sql('SET LOCAL ROLE webos_live_renewal')
+                    assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
+                    result=one('SELECT webos_credit.purge_retired_files(%s)',manager[0])
+                    sql('RESET ROLE')
+                    return result
+
+            def revisions(row):
+                return [r[0] for r in sql('SELECT ordinal FROM webos_files.revision '
+                    'WHERE (subject,id)=(%s,%s) ORDER BY ordinal',(manager[0],row[0]))]
+
+            book_name='Retirement billing.invoicebook'
+            book_id=uuid4()
+            invoice_json=json.dumps(billing_fixture,ensure_ascii=False).encode()
+            customer=billing_fixture['backup']['clients'][0]['id']
+            work=reference['backup']['projects'][0]['id']
+
+            def invoice_row(row):
+                return row[0],int(row[1].split('.')[1]),row[2],row[3]
+
+            def latest_invoice():
+                if catalog:
+                    return invoice_row(sql('SELECT id,revision,digest,size FROM webos_invoice.open_project(%s,NULL)',(book_id,)).fetchone())
+                return sql('SELECT id,ordinal,digest,size FROM webos_files.file_info(%s)',([book_name],)).fetchone()
+
+            def route(source,source_name,destination):
+                if catalog:
+                    return one('SELECT webos_invoice.route_timesheet_project(%s,%s,%s,%s,NULL,%s,%s,%s,%s)',
+                               business,source[0],revision(source),work,book_id,revision(destination),customer,'USD')
+                return one('SELECT webos_invoice.route_time(%s,%s,%s,%s,%s,%s,%s,%s)',
+                           business,[source_name],revision(source),work,[book_name],revision(destination),customer,'USD')
+
+            def take(project,title):
+                if catalog:
+                    return one("SELECT webos_teams.take_app_document('time-tracking',%s,%s,%s,%s)",business,project,title,uuid4())
+                return one("SELECT webos_teams.take_document('time-tracking',%s,%s,%s,%s)",business,project,title,uuid4())
+
+            with session(manager):
+                if catalog:
+                    dest=invoice_row(sql('SELECT id,revision,digest,size FROM webos_invoice.save_project(%s,%s,NULL,%s)',
+                        (book_id,book_name,invoice_json)).fetchone())
+                else:
+                    dest=sql('SELECT * FROM webos_files.accept_transfer(%s,NULL,%s,%s,NULL)',
+                             ([book_name],invoice_json,sha256(invoice_json).hexdigest())).fetchone()
+                route_id=route(ending,name,dest)
+                check('The normal billing consumer delivers the original approval once',one('SELECT webos_invoice.advance_time()')==0)
+                invoice_original=latest_invoice()
+                check('The normal billing consumer delivers the positive correction separately',one('SELECT webos_invoice.advance_time()')==0)
+                invoice_adjusted=latest_invoice()
+                assert invoice_original[1]==dest[1]+1 and invoice_adjusted[1]==dest[1]+2
+                dormant_name='Unapproved but routed.timesheet'
+                dormant=save(dormant_name,reference)
+                dormant_route=route(dormant,dormant_name,invoice_adjusted)
+
+                unshared=deepcopy(removed)
+                private_logo=logo+uuid4().bytes
+                private_logo_path='hourly-data/logo-1798763400001.png'
+                backup(unshared)['settings']['businessLogo']=private_logo_path
+                unshared['attachments']=[dict(path=private_logo_path,size=len(private_logo),type='image/png')]
+                unshared['files']={private_logo_path:base64.b64encode(private_logo).decode()}
+                backup(unshared)['clients'].append(dict(id='draft-client',name='Unissued work',currency='USD'))
+                late=save(name,unshared,ending)
+                reject('Files cannot call the private Time Tracking cleanup','42501',lambda:one(
+                       'SELECT webos_time.purge_private_project(%s,%s)',manager[0],late[0]))
+
+                after_void=deepcopy(received)
+                backup(after_void)['invoices'].clear()
+                for row in (month(after_void,'2026-12')[0],month(after_void)[0]):
+                    for lock in ('invoicedAt','lockedRate','lockedRounding','lockedMinimum','lockedCurrency'):
+                        row.pop(lock,None)
+                voided=save(filename,after_void,paid)
+                check('Voiding a local invoice creates a separate accepted edition',opened(filename,voided)==after_void)
+
+                shared_name='Shared consulting.timesheet'
+                initial=save(shared_name,start)
+                latest_shared=save(shared_name,reference,initial)
+                change=(latest_shared[0],) if catalog else ([shared_name],)
+                command='share_app_document' if catalog else 'share_document'
+                shared_project=one(f"SELECT webos_teams.{command}('time-tracking',%s,%s,%s,%s,'read')",
+                                   business,*change,revision(latest_shared),worker[0])
+            reject('Renewal cannot remove an active timesheet owner’s drafts','42501',purge)
+
+            delivery_ids=[entry['eventId'] for outcome in (receipt,correction) for entry in outcome['entries']]
+            pending_id=reversal['entries'][0]['eventId']
+            charge_id=str(uuid4())
+            one('SELECT webos_credit.finish_signup(%s)',manager[0])
+            one("SELECT webos_ledger.reserve_charge(%s,%s,9801,'Synthetic prior charge')",charge_id,manager[0])
+            one("SELECT webos_ledger.finish_charge(%s,%s,'posted')",charge_id,manager[0])
+            due=one('UPDATE webos_credit.account_lifetime SET paid_through='
+                    'floor(extract(epoch FROM clock_timestamp()))-60 WHERE subject=%s RETURNING paid_through',manager[0])
+            with db.transaction():
+                sql('SET LOCAL ROLE webos_live_renewal')
+                assert one('SELECT webos_credit.process_due(%s,%s)',manager[0],due)=='retiring'
+                assert one('SELECT webos_credit.process_due(%s,%s)',manager[0],due)=='skipped'
+                sql('RESET ROLE')
+            archives=sql("SELECT id,ordinal FROM webos_teams.retired_project_entry WHERE subject=%s AND kind='time-tracking'",
+                         (manager[0],)).fetchall()
+            check('Only the explicitly shared timesheet gets a team archive',archives==[latest_shared[:2]])
+            swept=purge()
+            assert (swept['removed'],swept['preserved'],swept['deferred'])==(3,4,0),swept
+            sql('SET CONSTRAINTS ALL IMMEDIATE')
+            sql('SET CONSTRAINTS ALL DEFERRED')
+            check('Unapproved routing, private copies and unused days are removed with their facts',
+                not revisions(dormant) and not revisions(duplicate) and not revisions(large)
+                and not one('SELECT EXISTS(SELECT FROM webos_invoice.time_route WHERE route=%s)',dormant_route)
+                and not one("SELECT EXISTS(SELECT FROM webos_time.record_key WHERE subject=%s AND native_key='clients:draft-client')",manager[0]))
+            check('Pure draft revisions are pruned while exact approved and native issued editions stay',
+                revisions(late)==[accepted[1],newer[1],ending[1]] and revisions(paid)==[billed[1],paid[1],voided[1]]
+                and revisions(latest_shared)==[latest_shared[1]])
+            for row in (accepted,newer,ending,billed,paid,voided,latest_shared,invoice_original,invoice_adjusted):
+                binary=one('SELECT webos_files.revision_bytes(%s,%s,%s)',manager[0],*row[:2])
+                assert (sha256(binary).hexdigest(),len(binary))==row[2:4],row
+            checks.append('All retained time and invoice decisions reconstruct their accepted hashes and lengths')
+            check('The approved hours, positive correction and negative reversal retain their exact signed facts',sql("""
+                SELECT e.approved_edition,e.worked_seconds,e.amount_cents,a.approved_by
+                FROM webos_time.work_event e JOIN webos_time.approval a
+                    ON (a.owner_subject,a.item,a.ordinal)=(e.owner_subject,e.item,e.approved_edition)
+                WHERE (e.owner_subject,e.item)=(%s,%s) ORDER BY e.approved_edition,e.work_day
+                """,(manager[0],accepted[0])).fetchall()==[
+                      (accepted[1],1800,5000,manager[0]),(accepted[1],2700,7500,manager[0]),
+                      (newer[1],3600,10000,manager[0]),(ending[1],0,0,manager[0])])
+            delivered=sql('SELECT d.event::text,d.ordinal,d.invoice_id FROM webos_invoice.time_delivery d WHERE d.route=%s',
+                          (route_id,)).fetchall()
+            check('Previously delivered events still have one posted invoice receipt each',
+                {event for event,_,_ in delivered}==set(delivery_ids)
+                and {ordinal for _,ordinal,_ in delivered}=={invoice_original[1],invoice_adjusted[1]}
+                and len({bill for *_,bill in delivered})==2)
+            check('The signed reversal remains in the outbox without a false delivery receipt',sql("""
+                SELECT o.event_id::text,d.event FROM webos_time.billing_outbox o LEFT JOIN webos_invoice.time_delivery d
+                  ON d.event=o.event_id WHERE o.event_id=%s
+                """,(pending_id,)).fetchone()==(pending_id,None))
+            check('Retirement removes the draft logo and preserves the original for both local payments',
+                not one('SELECT EXISTS(SELECT FROM webos_files.content WHERE digest=%s)',sha256(private_logo).hexdigest())
+                and one('SELECT bytes FROM webos_files.content WHERE digest=%s',sha256(logo).hexdigest())==logo)
+            check('Repeated sweep leaves all recorded work and billing receipts unchanged',purge()==dict(
+                removed=0,directories=0,content=0,preserved=swept['preserved'],deferred=0))
+            with session(manager,ready=False):
+                reject('The original manager session is denied after retirement','42501',lambda:one('SELECT webos_files.open_home()'))
+            with session(worker):
+                clone_name='Read only archive.timesheet'
+                recovery=take(shared_project,clone_name)
+                if catalog:
+                    row=sql('SELECT id,revision,digest,size FROM webos_time.open_project(%s,NULL)',(recovery,)).fetchone()
+                    after=invoice_row(row)
+                else:
+                    after=sql('SELECT id,ordinal,digest,size FROM webos_files.file_info(%s)',([clone_name],)).fetchone()
+                check('A current reader can copy the exact shared timesheet after retirement',
+                      after[2]==latest_shared[2] and opened(clone_name,after)==reference)
+                reject('Current team membership grants no access to unrelated approved work','WF404' if catalog else 'WF409',
+                       lambda:opened(filename,paid))
+                check('A team reader cannot deliver pending billing for the retired manager',one('SELECT webos_invoice.advance_time()') is None)
+            with session(outsider):
+                reject('The unrelated account cannot recover the retired shared project','42501',
+                       lambda:take(shared_project,'Unrelated recovery.timesheet'))
+            sql('DELETE FROM webos_teams.member WHERE (business,subject)=(%s,%s)',(business,worker[0]))
+            with session(worker):
+                reject('Removing membership revokes archived access','42501',lambda:take(shared_project,'After revocation.timesheet'))
+                check('The copy already taken still belongs to the worker',opened(clone_name,after)==reference)
         sql('SET CONSTRAINTS ALL IMMEDIATE')
         db.rollback()
     return dict(checks=checks,timings=timings)
