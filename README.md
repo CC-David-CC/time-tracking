@@ -1,6 +1,6 @@
 # Time Tracking for WebOS
 
-Track time by client and project, review timesheets, and export time reports. Open **Office → Time Tracking** to create a client and project and log time against them.
+Track time by client and project, review timesheets, and export time reports. Open **Management → People & Projects → Time Tracking** to create a client and project and log time against them.
 
 Create work locations from **Projects**, then assign a location to each project. Timers use the assigned location’s calendar and record separate entries on either side of midnight. Reports filter by location and retain each client's billing currency. Regional CSV exports include the recorded location and time zone.
 
