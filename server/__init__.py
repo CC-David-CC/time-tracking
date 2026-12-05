@@ -7,8 +7,9 @@ from uuid import UUID
 from psycopg import Error
 from psycopg.types.json import Jsonb
 
-from webos_storage.policy import Conflict, Denied, exact, parts
+from webos_storage.policy import Denied, exact, parts
 from webos_storage.team_projects import TEAM_CATALOG_FIELDS, TEAM_FIELDS, dispatch_project
+from webos_storage.user_store import Conflict
 
 
 MAX_PROJECT_BYTES = 128 * 1024 * 1024
