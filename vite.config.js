@@ -10,7 +10,7 @@ export default defineConfig({
     name:'timesheet-hosted-assets',
     generateBundle() {
       const add = name => this.emitFile({type:'asset',fileName:name,source:readFileSync(join('public',name))});
-      for (const name of ['manifest.webmanifest','favicon.ico']) add(name);
+      for (const name of ['manifest.webmanifest','favicon.ico','payroll.mjs']) add(name);
       for (const folder of ['icons','legal']) for (const name of readdirSync(join('public',folder))) add(folder+'/'+name);
     },
   }],

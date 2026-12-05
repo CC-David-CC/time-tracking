@@ -154,6 +154,8 @@ export function mount(host) {
   view.ready.then(async()=>{
     const context=await host.storage.workspaceFileContext();
     if (!context.valid() || controller.signal.aborted) return;
+    const {installPayroll}=await import('./native/payroll.mjs');
+    installPayroll(view,context,controller.signal);
     const {installTeamProjects}=await import('./team-projects.mjs');
     await installTeamProjects(view,context,controller.signal,manifest);
     if (!controller.signal.aborted) installWorkReview(view,context,controller.signal);

@@ -1,0 +1,449 @@
+BEGIN;
+
+CREATE TABLE webos_time.payroll_route (
+    business uuid PRIMARY KEY REFERENCES webos_business.workspace,
+    route uuid NOT NULL UNIQUE REFERENCES webos_accounting.route,
+    time_source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    accounting_source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    configured_by text NOT NULL REFERENCES webos_identity.subject
+);
+CREATE TABLE webos_time.pay_run (
+    id uuid PRIMARY KEY, business uuid NOT NULL REFERENCES webos_time.payroll_route,
+    title text NOT NULL CHECK(length(btrim(title)) BETWEEN 1 AND 120),
+    starts date NOT NULL, ends date NOT NULL CHECK(ends>=starts),
+    supervisor text NOT NULL REFERENCES webos_identity.subject,
+    agreed_terms text NOT NULL CHECK(length(btrim(agreed_terms)) BETWEEN 1 AND 2000),
+    selection jsonb NOT NULL, preview_digest text NOT NULL CHECK(preview_digest ~ '^[a-f0-9]{64}$'),
+    approved_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_time.pay_wage (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(), run uuid NOT NULL REFERENCES webos_time.pay_run,
+    worker text NOT NULL REFERENCES webos_identity.subject, worker_name text NOT NULL,
+    seconds bigint NOT NULL CHECK(seconds>0),
+    hourly_cc bigint NOT NULL CHECK(hourly_cc BETWEEN 1 AND 1000000000),
+    principal bigint NOT NULL CHECK(principal BETWEEN 1 AND 90071992547409),
+    accrual uuid NOT NULL UNIQUE REFERENCES webos_accounting.event,
+    UNIQUE(run,worker)
+);
+CREATE TABLE webos_time.pay_attendance (
+    wage uuid NOT NULL REFERENCES webos_time.pay_wage, report uuid PRIMARY KEY REFERENCES webos_shifts.crew_decision,
+    business uuid NOT NULL REFERENCES webos_time.payroll_route, roster uuid NOT NULL, site text NOT NULL, shift text NOT NULL,
+    source bigint NOT NULL REFERENCES webos_exchange.file_revision, worked_seconds bigint NOT NULL CHECK(worked_seconds>0),
+    approval jsonb NOT NULL,
+    UNIQUE(business,roster,site,shift)
+);
+CREATE TABLE webos_time.pay_payment (
+    wage uuid PRIMARY KEY REFERENCES webos_time.pay_wage,
+    operation bigint NOT NULL UNIQUE REFERENCES webos_ledger.operations,
+    signer text NOT NULL REFERENCES webos_identity.subject, request_id uuid NOT NULL UNIQUE,
+    journal uuid NOT NULL UNIQUE REFERENCES webos_accounting.event,
+    receipt jsonb NOT NULL, paid_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_time.pay_reimbursement (
+    operation bigint PRIMARY KEY REFERENCES webos_expense.cc_reimbursement(operation),
+    wage uuid NOT NULL REFERENCES webos_time.pay_wage,
+    request_id uuid NOT NULL UNIQUE, linked_by text NOT NULL REFERENCES webos_identity.subject,
+    original_journal uuid NOT NULL REFERENCES webos_accounting.event,
+    journal uuid UNIQUE REFERENCES webos_accounting.event,
+    same_book boolean NOT NULL, linked_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+ALTER TABLE webos_time.payroll_route ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_time.pay_run ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_time.pay_wage ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_time.pay_attendance ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_time.pay_payment ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_time.pay_reimbursement ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_time.pay_actor(action text) RETURNS text LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for(action);
+BEGIN
+    IF NOT webos_files.app_available_to('time-tracking',who) THEN
+        RAISE EXCEPTION 'Time Tracking unavailable' USING ERRCODE='42501'; END IF;
+    RETURN who;
+END $$;
+
+CREATE FUNCTION webos_time.pay_supervisor(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_business.owns(team,who) OR webos_business.allowed(team,team,who,'manage')
+$$;
+
+CREATE FUNCTION webos_time.pay_bookkeeper(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_business.owns(team,who) OR webos_business.allowed(team,team,who,'bookkeep')
+$$;
+
+CREATE FUNCTION webos_time.pay_wallet_actor(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_time.pay_bookkeeper(team,who) AND webos_business.allowed(team,team,who,'pay')
+$$;
+
+CREATE FUNCTION webos_time.pay_source(who text,item_id uuid,codec_name text,expected text)
+RETURNS webos_files.current_app_project LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE f webos_files.current_app_project;
+BEGIN
+    SELECT * INTO f FROM webos_files.current_app_project WHERE (subject,id,codec)=(who,item_id,codec_name);
+    IF NOT FOUND OR f.id::text||'.'||f.ordinal IS DISTINCT FROM expected THEN
+        RAISE EXCEPTION 'Reopen the current accepted project' USING ERRCODE='WF409'; END IF;
+    RETURN f;
+END $$;
+
+CREATE FUNCTION webos_time.pay_books(team uuid,item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_time.pay_actor('read'); project_file webos_files.current_app_project;
+BEGIN
+    IF NOT webos_business.owns(team,who) THEN RAISE EXCEPTION 'The business owner selects the payroll book' USING ERRCODE='42501'; END IF;
+    PERFORM webos_files.require_app_project('accounting/1-json-1','read');
+    project_file:=webos_time.pay_source(who,item_id,'accounting/1-json-1',expected);
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.local_id,'name',coalesce(b.backup_header#>>'{settings,companyName}',b.local_id),
+        'accounts',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.id,'name',a.fields->>'name','type',a.fields->>'type')
+            ORDER BY a.fields->>'name'),'[]') FROM webos_accounting.record a
+            WHERE (a.book,a.collection)=(b.book,'accounts') AND coalesce(a.fields->>'active','true')='true'))
+        ORDER BY b.position),'[]')
+        FROM webos_accounting.snapshot n JOIN webos_accounting.book b USING(snapshot)
+        WHERE (n.owner_subject,n.item,n.ordinal)=(who,item_id,project_file.ordinal) AND b.backup_header#>>'{settings,currency}'='XCC');
+END $$;
+
+CREATE FUNCTION webos_time.pay_accounts(book_row bigint,mapping jsonb) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_typeof(mapping)='object'
+       AND (SELECT count(DISTINCT value)=5 FROM jsonb_each_text(mapping))
+       AND NOT EXISTS(
+        SELECT FROM (VALUES('wages','expense'),('advance','expense'),('fees','expense'),
+                           ('payable','otherCurrentLiability'),('wallet','otherCurrentAsset')) required(key,kind)
+        WHERE NOT EXISTS(SELECT FROM webos_accounting.record a WHERE (a.book,a.collection,a.id)=(book_row,'accounts',mapping->>required.key)
+             AND (a.fields->>'type'=required.kind OR (required.key='wallet' AND a.fields->>'type'='bank'))
+             AND coalesce(a.fields->>'active','true')='true'))
+$$;
+
+CREATE FUNCTION webos_time.pay_configure(team uuid,time_item uuid,time_expected text,book_item uuid,book_expected text,
+    native_book text,mapping jsonb) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_time.pay_actor('create'); src webos_files.current_app_project; dst webos_files.current_app_project;
+    src_binding uuid; dst_binding uuid; b bigint; route_id uuid; prior webos_time.payroll_route;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_business.owns(team,who) THEN RAISE EXCEPTION 'The business owner connects payroll' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_time.payroll_route p WHERE p.business=team;
+    IF FOUND THEN
+        IF NOT EXISTS(SELECT FROM webos_accounting.route r JOIN webos_teams.project source ON (source.business,source.project)=(r.business,r.source_project)
+            JOIN webos_teams.project destination ON (destination.business,destination.project)=(r.business,r.destination)
+            WHERE r.route=prior.route AND (source.item,destination.item,r.destination_book)=(time_item,book_item,native_book))
+            OR mapping IS DISTINCT FROM (SELECT jsonb_object_agg(source_account,target_account) FROM webos_accounting.account_mapping WHERE route=prior.route) THEN
+            RAISE EXCEPTION 'This business already has a payroll posting route' USING ERRCODE='WF409'; END IF;
+        RETURN jsonb_build_object('route',prior.route);
+    END IF;
+    src:=webos_time.pay_source(who,time_item,'time-tracking/1-json-1',time_expected);
+    dst:=webos_time.pay_source(who,book_item,'accounting/1-json-1',book_expected);
+    SELECT k.book INTO b FROM webos_accounting.snapshot s JOIN webos_accounting.book k USING(snapshot)
+        WHERE (s.owner_subject,s.item,s.ordinal,k.local_id)=(who,dst.id,dst.ordinal,native_book)
+        AND k.backup_header#>>'{settings,currency}'='XCC';
+    IF b IS NULL OR webos_time.pay_accounts(b,mapping) IS NOT TRUE THEN
+        RAISE EXCEPTION 'Select an XCC book and distinct wallet, payable, wage, reimbursement and fee accounts' USING ERRCODE='WF409'; END IF;
+    src_binding:=webos_teams.bind_app_project(team,src.id,time_expected,'time-tracking/1-json-1');
+    dst_binding:=webos_accounting.bind_app_book(team,dst.id,book_expected);
+    INSERT INTO webos_accounting.route(business,source_project,source_book,destination,destination_book,starting_ordinal,purpose)
+        VALUES(team,src_binding,'XCC',dst_binding,native_book,src.ordinal,'payroll') RETURNING route INTO route_id;
+    INSERT INTO webos_accounting.account_mapping SELECT route_id,key,value FROM jsonb_each_text(mapping);
+    INSERT INTO webos_time.payroll_route VALUES(team,route_id,webos_exchange.reference(who,src.id,src.ordinal),
+        webos_exchange.reference(who,dst.id,dst.ordinal),who);
+    RETURN jsonb_build_object('route',route_id);
+END $$;
+
+CREATE FUNCTION webos_time.pay_chart(team uuid,post_day date)
+RETURNS TABLE(posting webos_accounting.route,mapping jsonb) LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE b webos_accounting.book;
+BEGIN
+    SELECT r.* INTO posting FROM webos_time.payroll_route p JOIN webos_accounting.route r ON r.route=p.route WHERE p.business=team;
+    IF posting.route IS NULL THEN RAISE EXCEPTION 'Connect the company CC Accounting book first' USING ERRCODE='WF409'; END IF;
+    SELECT k.* INTO b FROM webos_teams.project p
+    JOIN webos_files.current_app_project f ON (f.subject,f.id)=(p.owner_subject,p.item)
+    JOIN webos_accounting.snapshot s ON (s.owner_subject,s.item,s.ordinal)=(f.subject,f.id,f.ordinal)
+    JOIN webos_accounting.book k USING(snapshot)
+    WHERE (p.business,p.project,k.local_id)=(team,posting.destination,posting.destination_book)
+      AND k.backup_header#>>'{settings,currency}'='XCC';
+    SELECT jsonb_object_agg(source_account,target_account) INTO mapping FROM webos_accounting.account_mapping WHERE route=posting.route;
+    IF b.book IS NULL OR coalesce(b.backup_header#>>'{settings,closeDate}','')>=post_day::text
+        OR webos_time.pay_accounts(b.book,mapping) IS NOT TRUE THEN
+        RAISE EXCEPTION 'The CC book or mapped accounts are unavailable for this posting date' USING ERRCODE='WF409'; END IF;
+    RETURN NEXT;
+END $$;
+
+CREATE FUNCTION webos_time.pay_unclaimed(team uuid,first_day date,last_day date)
+RETURNS TABLE(report uuid,roster uuid,site text,shift text,site_name text,worker text,worker_name text,work_day date,
+    seconds bigint,source bigint,token text,clock_in text,clock_out text,break_minutes integer,decided_by text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH latest AS (
+      SELECT DISTINCT ON(s.item,coalesce(s.site_id,'@primary'),s.native_id) r.id,s.item,coalesce(s.site_id,'@primary') AS site_id,
+         s.native_id,s.site_name,a.worker,s.person,s.day::date AS day,coalesce(s.zone,'UTC') AS zone,s.start_time,
+         r.clock_in,r.clock_out,r.status,coalesce((s.identity->>10)::integer,0) AS break_minutes,d.revision,v.token,d.actor
+      FROM webos_shifts.crew_report r JOIN webos_shifts.crew_decision d ON d.report=r.id AND d.outcome='approved'
+      JOIN webos_shifts.crew_assignment a ON a.id=r.assignment
+      JOIN webos_shifts.crew_shift s ON s.row_id=r.observed_shift
+      JOIN webos_exchange.revision_info v ON v.revision=d.revision
+      WHERE a.business=team AND s.day::date BETWEEN first_day AND last_day
+      ORDER BY s.item,coalesce(s.site_id,'@primary'),s.native_id,d.decided_at DESC,r.sequence DESC,r.id
+    )
+    SELECT r.id,r.item,r.site_id,r.native_id,r.site_name,r.worker,r.person,r.day,
+        extract(epoch FROM (upper(win.span)-lower(win.span)))::bigint-r.break_minutes*60,r.revision,r.token,
+        r.clock_in,r.clock_out,r.break_minutes,r.actor
+    FROM latest r CROSS JOIN LATERAL webos_shifts.staffing_span(jsonb_build_object(
+        'date',r.day+CASE WHEN nullif(r.clock_in,'')::time-r.start_time::time < interval '-12 hours' THEN 1
+                        WHEN nullif(r.clock_in,'')::time-r.start_time::time > interval '12 hours' THEN -1 ELSE 0 END,
+        'start',nullif(r.clock_in,''),'end',nullif(r.clock_out,'')),r.zone) AS win(span)
+    WHERE r.status IN ('present','late') AND upper(win.span)-lower(win.span)>make_interval(mins=>r.break_minutes)
+      AND NOT EXISTS(SELECT FROM webos_time.pay_attendance c WHERE (c.business,c.roster,c.site,c.shift)=(team,r.item,r.site_id,r.native_id))
+$$;
+
+CREATE FUNCTION webos_time.pay_options(team uuid,first_day date,last_day date) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_time.pay_actor('read');
+BEGIN
+    IF NOT webos_time.pay_supervisor(team,who) THEN RAISE EXCEPTION 'Payroll supervisor required' USING ERRCODE='42501'; END IF;
+    IF last_day<first_day OR last_day-first_day>91 THEN RAISE EXCEPTION 'Choose a pay period of up to 92 days' USING ERRCODE='22023'; END IF;
+    RETURN (SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.worker_name,r.work_day,r.shift),'[]')
+        FROM webos_time.pay_unclaimed(team,first_day,last_day) r);
+END $$;
+
+CREATE FUNCTION webos_time.pay_calculate(team uuid,first_day date,last_day date,selected uuid[],rates jsonb) RETURNS jsonb
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE sources jsonb; wages jsonb;
+BEGIN
+    IF last_day<first_day OR last_day-first_day>91 OR NOT coalesce(cardinality(selected) BETWEEN 1 AND 200,false)
+        OR jsonb_typeof(rates) IS DISTINCT FROM 'object'
+        OR EXISTS(SELECT FROM jsonb_each_text(rates) e WHERE e.value !~ '^[1-9][0-9]{0,9}$' OR e.value::numeric>1000000000) THEN
+        RAISE EXCEPTION 'Select approved attendance and enter agreed whole CC hourly rates' USING ERRCODE='22023'; END IF;
+    SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.report),'[]') INTO sources
+        FROM webos_time.pay_unclaimed(team,first_day,last_day) x WHERE x.report=ANY(selected);
+    IF jsonb_array_length(sources)<>cardinality(selected) THEN
+        RAISE EXCEPTION 'An attendance approval changed or is already in a pay run' USING ERRCODE='WF409'; END IF;
+    SELECT jsonb_agg(jsonb_build_object('worker',w.worker,'name',w.name,'seconds',w.seconds,
+        'rate',w.rate::text,'principal',round(w.seconds::numeric*w.rate/3600)::text) ORDER BY w.worker)
+    INTO wages FROM (
+        SELECT x.worker,max(x.worker_name) AS name,sum(x.seconds)::bigint AS seconds,(rates->>x.worker)::bigint AS rate
+        FROM jsonb_to_recordset(sources) x(worker text,worker_name text,seconds bigint) GROUP BY x.worker
+    ) w;
+    IF EXISTS(SELECT FROM jsonb_array_elements(wages) w WHERE w->>'rate' IS NULL OR (w->>'principal')::numeric NOT BETWEEN 1 AND 90071992547409)
+       OR jsonb_array_length(wages)<>(SELECT count(*) FROM jsonb_object_keys(rates)) THEN
+        RAISE EXCEPTION 'Enter one rate per selected worker and a positive payable amount' USING ERRCODE='22023'; END IF;
+    RETURN jsonb_build_object('sources',sources,'wages',wages);
+END $$;
+
+CREATE FUNCTION webos_time.pay_preview(team uuid,first_day date,last_day date,selected uuid[],rates jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_time.pay_actor('read'); result jsonb;
+BEGIN
+    IF NOT webos_time.pay_supervisor(team,who) THEN RAISE EXCEPTION 'Payroll supervisor required' USING ERRCODE='42501'; END IF;
+    PERFORM FROM webos_time.pay_chart(team,last_day);
+    result:=webos_time.pay_calculate(team,first_day,last_day,selected,rates);
+    RETURN result||jsonb_build_object('digest',encode(sha256(convert_to(result::text,'UTF8')),'hex'));
+END $$;
+
+CREATE FUNCTION webos_time.pay_approve(target uuid,team uuid,title_value text,first_day date,last_day date,
+    selected uuid[],rates jsonb,terms text,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_time.pay_actor('create'); prior webos_time.pay_run; choice jsonb; result jsonb; chart record;
+    item jsonb; worker_id text; wages_id uuid; journal_id uuid; seconds bigint; principal bigint; hourly_rate bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_time.pay_supervisor(team,who) THEN RAISE EXCEPTION 'Payroll supervisor required' USING ERRCODE='42501'; END IF;
+    choice:=jsonb_build_object('reports',to_jsonb(ARRAY(SELECT x FROM unnest(selected) x ORDER BY x)),'rates',rates);
+    SELECT * INTO prior FROM webos_time.pay_run WHERE id=target;
+    IF FOUND THEN
+        IF (prior.business,prior.title,prior.starts,prior.ends,prior.selection,prior.supervisor,prior.agreed_terms,prior.preview_digest)
+            IS DISTINCT FROM (team,btrim(title_value),first_day,last_day,choice,who,btrim(terms),expected) THEN
+            RAISE EXCEPTION 'This pay run reference was already signed' USING ERRCODE='WF409'; END IF;
+        RETURN jsonb_build_object('id',target,'approvedAt',prior.approved_at);
+    END IF;
+    SELECT * INTO STRICT chart FROM webos_time.pay_chart(team,last_day);
+    result:=webos_time.pay_calculate(team,first_day,last_day,selected,rates);
+    IF encode(sha256(convert_to(result::text,'UTF8')),'hex') IS DISTINCT FROM expected THEN
+        RAISE EXCEPTION 'Review the current approved hours and agreed rates again' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_time.pay_run(id,business,title,starts,ends,supervisor,agreed_terms,selection,preview_digest)
+        VALUES(target,team,btrim(title_value),first_day,last_day,who,btrim(terms),choice,expected) RETURNING * INTO prior;
+    FOR item IN SELECT value FROM jsonb_array_elements(result->'wages') LOOP
+        worker_id:=item->>'worker';
+        seconds:=(item->>'seconds')::bigint;
+        hourly_rate:=(item->>'rate')::bigint;
+        principal:=(item->>'principal')::bigint;
+        journal_id:=webos_accounting.emit(chart.posting,'wage-accrual:'||target||':'||worker_id,(chart.posting).starting_ordinal,
+            'payroll-wage-accrual',last_day,'XCC',format('Approved wages · %s · %s · %s seconds at %s CC/hour',
+                prior.title,item->>'name',seconds,hourly_rate),
+            jsonb_build_array(jsonb_build_array(chart.mapping->>'wages',principal*100,'Approved wage expense'),
+                jsonb_build_array(chart.mapping->>'payable',-principal*100,'Worker wages payable')),NULL,NULL);
+        INSERT INTO webos_time.pay_wage(run,worker,worker_name,seconds,hourly_cc,principal,accrual)
+            VALUES(target,worker_id,item->>'name',seconds,hourly_rate,principal,journal_id) RETURNING id INTO wages_id;
+        INSERT INTO webos_time.pay_attendance(wage,report,business,roster,site,shift,source,worked_seconds,approval)
+        SELECT wages_id,(x->>'report')::uuid,team,(x->>'roster')::uuid,x->>'site',x->>'shift',
+            (x->>'source')::bigint,(x->>'seconds')::bigint,x
+        FROM jsonb_array_elements(result->'sources') x WHERE x->>'worker'=worker_id;
+    END LOOP;
+    RETURN jsonb_build_object('id',target,'approvedAt',prior.approved_at);
+END $$;
+
+CREATE FUNCTION webos_time.pay_wage_command(wage_id uuid,target uuid,fee bigint,mandate_id uuid,confirm boolean,transfers boolean)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_time.pay_actor(CASE WHEN confirm THEN 'create' ELSE 'read' END);
+    w webos_time.pay_wage; run webos_time.pay_run; prior webos_time.pay_payment; chart record;
+    payload jsonb; posted webos_ledger.operations; payment jsonb; journal_id uuid;
+    day date:=(clock_timestamp() AT TIME ZONE 'UTC')::date;
+    sess uuid:=current_setting('webos_files.session')::uuid;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO w FROM webos_time.pay_wage WHERE id=wage_id;
+    SELECT * INTO run FROM webos_time.pay_run WHERE id=w.run;
+    IF w.id IS NULL OR NOT webos_time.pay_wallet_actor(run.business,who) THEN
+        RAISE EXCEPTION 'A payroll clerk with organization payment authority is required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_time.pay_payment WHERE wage=w.id;
+    IF FOUND THEN
+        IF confirm AND (prior.signer,(prior.receipt->>'fee')::bigint,(prior.receipt->>'mandate')::uuid)
+            IS DISTINCT FROM (who,fee,mandate_id) THEN
+            RAISE EXCEPTION 'These wages have already been paid' USING ERRCODE='WF409'; END IF;
+        RETURN prior.receipt||jsonb_build_object('journal',prior.journal,'paidAt',prior.paid_at);
+    END IF;
+    IF NOT EXISTS(SELECT FROM webos_accounting.delivery d WHERE d.event=w.accrual) THEN
+        RAISE EXCEPTION 'Wait for the approved wages to post in Accounting' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO STRICT chart FROM webos_time.pay_chart(run.business,day);
+    payload:=jsonb_build_object('resource','ledger','operation',CASE WHEN confirm THEN 'party-pay' ELSE 'party-quote' END,
+        'business',run.business,'target',w.worker,'amount',w.principal::text,'purpose',left('Wages · '||run.title||' · '||w.worker_name,160),
+        'reference',target,'fee',fee::text,'mandate',mandate_id);
+    payment:=webos_business.wallet_command(who,sess,payload,transfers);
+    IF NOT confirm THEN RETURN payment; END IF;
+    SELECT * INTO STRICT posted FROM webos_ledger.operations o WHERE o.reference=payment->>'reference'
+        AND o.subject='party:'||run.business AND o.kind='transfer' AND o.status='posted';
+    IF posted.amount<>w.principal OR posted.transfer_fee<0 OR posted.transfer_fee>(90071992547409-w.principal) THEN
+        RAISE EXCEPTION 'The approved amount or confirmed fee changed' USING ERRCODE='WF409'; END IF;
+    journal_id:=webos_accounting.emit(chart.posting,'wage-payout:'||w.id,(chart.posting).starting_ordinal,'payroll-wage-payment',
+        (to_timestamp(posted.finished_at) AT TIME ZONE 'UTC')::date,'XCC',
+        'Wage payment · '||w.worker_name||' · Ledger '||posted.reference,
+        jsonb_build_array(jsonb_build_array(chart.mapping->>'payable',posted.amount*100,'Wages paid'),
+            jsonb_build_array(chart.mapping->>'wallet',-(posted.amount+posted.transfer_fee)*100,'Employer wallet debit'))||
+        CASE WHEN posted.transfer_fee>0 THEN jsonb_build_array(jsonb_build_array(chart.mapping->>'fees',posted.transfer_fee*100,'Ledger transfer fee')) ELSE '[]' END,
+        NULL,NULL);
+    INSERT INTO webos_accounting.prerequisite VALUES(journal_id,w.accrual);
+    INSERT INTO webos_time.pay_payment(wage,operation,signer,request_id,journal,receipt)
+        VALUES(w.id,posted.seq,who,target,journal_id,payment) RETURNING * INTO prior;
+    RETURN payment||jsonb_build_object('journal',journal_id,'paidAt',prior.paid_at);
+END $$;
+
+CREATE FUNCTION webos_time.pay_expense_sources(w webos_time.pay_wage,team uuid)
+RETURNS TABLE(operation bigint,reference text,principal bigint,fee bigint,paid_on date,journal uuid,proof jsonb,accepted_revision text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT o.seq,o.reference,o.amount,o.transfer_fee,(to_timestamp(o.finished_at) AT TIME ZONE 'UTC')::date,
+        x.journal,x.proof,x.item::text||'.'||x.settled_ordinal
+    FROM webos_expense.cc_reimbursement x JOIN webos_ledger.operations o ON o.seq=x.operation
+    JOIN webos_accounting.delivery d ON d.event=x.journal
+    WHERE x.business=team AND o.subject='party:'||team AND o.kind='transfer' AND o.status='posted'
+       AND x.proof->>'recipient'=w.worker
+       AND EXISTS(SELECT FROM webos_ledger.movements m WHERE (m.operation,m.source,m.destination,m.amount)=
+           (o.seq,'regular:party:'||team,'regular:'||w.worker,o.amount))
+$$;
+
+CREATE FUNCTION webos_time.pay_link_expense(wage_id uuid,target uuid,reference_text text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_time.pay_actor('create'); w webos_time.pay_wage; run webos_time.pay_run; prior webos_time.pay_reimbursement;
+    x record; chart record; old_route webos_accounting.route; event_id uuid; already_booked boolean; lines jsonb; credit bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO w FROM webos_time.pay_wage WHERE id=wage_id;
+    SELECT * INTO run FROM webos_time.pay_run WHERE id=w.run;
+    IF w.id IS NULL OR NOT webos_time.pay_bookkeeper(run.business,who) THEN
+        RAISE EXCEPTION 'A payroll clerk can reconcile reimbursed expenses' USING ERRCODE='42501'; END IF;
+    SELECT * INTO x FROM webos_time.pay_expense_sources(w,run.business) s WHERE s.reference=reference_text;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose the worker’s posted Expenses reimbursement' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO prior FROM webos_time.pay_reimbursement WHERE operation=x.operation;
+    IF FOUND THEN
+        IF prior.wage<>wage_id THEN RAISE EXCEPTION 'This reimbursement already belongs to a different pay run' USING ERRCODE='WF409'; END IF;
+        RETURN jsonb_build_object('reference',reference_text,'journal',prior.journal,'linkedAt',prior.linked_at);
+    END IF;
+    IF x.principal<1 OR x.fee<0 OR x.fee>90071992547409-x.principal THEN
+        RAISE EXCEPTION 'The reimbursement is outside the native book amount range' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO STRICT chart FROM webos_time.pay_chart(run.business,x.paid_on);
+    SELECT r.* INTO STRICT old_route FROM webos_accounting.route r JOIN webos_accounting.event e USING(route) WHERE e.event=x.journal;
+    already_booked:=(old_route.destination,old_route.destination_book)=((chart.posting).destination,(chart.posting).destination_book);
+    IF already_booked AND NOT EXISTS(SELECT FROM webos_accounting.event_line l WHERE l.event=x.journal
+            AND (l.account,l.amount)=(chart.mapping->>'wallet',-x.principal*100)) THEN
+        RAISE EXCEPTION 'Reconcile the original wallet principal in the CC book before linking the fee' USING ERRCODE='WF409'; END IF;
+    credit:=CASE WHEN already_booked THEN x.fee ELSE x.principal+x.fee END;
+    IF credit>0 THEN
+        lines:=jsonb_build_array(jsonb_build_array(chart.mapping->>'wallet',-credit*100,'Employer wallet debit'))||
+            CASE WHEN already_booked THEN '[]' ELSE jsonb_build_array(jsonb_build_array(chart.mapping->>'advance',x.principal*100,'Expense reimbursement principal')) END||
+            CASE WHEN x.fee>0 THEN jsonb_build_array(jsonb_build_array(chart.mapping->>'fees',x.fee*100,'Ledger transfer fee')) ELSE '[]' END;
+        event_id:=webos_accounting.emit(chart.posting,'reimbursement:'||x.operation,(chart.posting).starting_ordinal,
+            'payroll-expense-payment',x.paid_on,'XCC','Reimbursement · '||w.worker_name||' · Ledger '||reference_text,
+            lines,NULL,NULL);
+        INSERT INTO webos_accounting.prerequisite VALUES(event_id,x.journal);
+    END IF;
+    INSERT INTO webos_time.pay_reimbursement(operation,wage,request_id,linked_by,original_journal,journal,same_book)
+        VALUES(x.operation,wage_id,target,who,x.journal,event_id,already_booked) RETURNING * INTO prior;
+    RETURN jsonb_build_object('reference',reference_text,'journal',prior.journal,'linkedAt',prior.linked_at);
+EXCEPTION WHEN unique_violation THEN
+    RAISE EXCEPTION 'This reimbursement reference was already used' USING ERRCODE='WF409';
+END $$;
+
+CREATE FUNCTION webos_time.pay_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_time.pay_actor('read');
+BEGIN
+    RETURN jsonb_build_object('businesses',(
+        SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.business,'name',n.name,'configured',cfg.route IS NOT NULL,
+            'owner',webos_business.owns(b.business,who),'supervisor',webos_time.pay_supervisor(b.business,who)) ORDER BY n.name),'[]')
+        FROM webos_business.workspace b JOIN webos_teams.business n ON n.id=b.business
+        LEFT JOIN webos_time.payroll_route cfg ON cfg.business=b.business
+        WHERE webos_time.pay_supervisor(b.business,who) OR webos_time.pay_bookkeeper(b.business,who)),
+        'runs',(
+        SELECT coalesce(jsonb_agg(jsonb_build_object('id',r.id,'title',r.title,'start',r.starts,'end',r.ends,
+            'business',n.name,'approvedAt',r.approved_at) ORDER BY r.approved_at DESC),'[]')
+        FROM webos_time.pay_run r JOIN webos_teams.business n ON n.id=r.business
+        WHERE webos_time.pay_supervisor(r.business,who) OR webos_time.pay_bookkeeper(r.business,who)
+           OR EXISTS(SELECT FROM webos_time.pay_wage w WHERE (w.run,w.worker)=(r.id,who))));
+END $$;
+
+CREATE FUNCTION webos_time.pay_open(run_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_time.pay_actor('read'); r webos_time.pay_run;
+    sees_all boolean; clerk boolean; can_pay boolean;
+BEGIN
+    SELECT * INTO r FROM webos_time.pay_run x WHERE x.id=run_id;
+    clerk:=webos_time.pay_bookkeeper(r.business,who);
+    can_pay:=webos_time.pay_wallet_actor(r.business,who);
+    sees_all:=clerk OR webos_time.pay_supervisor(r.business,who);
+    IF r.id IS NULL OR NOT (sees_all OR EXISTS(SELECT FROM webos_time.pay_wage w WHERE (w.run,w.worker)=(run_id,who))) THEN
+        RAISE EXCEPTION 'Pay run unavailable' USING ERRCODE='42501'; END IF;
+    RETURN jsonb_build_object('id',r.id,'title',r.title,'start',r.starts,'end',r.ends,'terms',r.agreed_terms,
+      'approvedAt',r.approved_at,'supervisor',webos_business.wallet_name(r.supervisor),'canPay',can_pay,'clerk',clerk,
+      'wages',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',w.id,'name',w.worker_name,'seconds',w.seconds,
+          'rate',w.hourly_cc::text,'principal',w.principal::text,'accrual',w.accrual,'accrualPosted',ac.event IS NOT NULL,
+          'paidAt',p.paid_at,'reference',p.receipt->>'reference','fee',p.receipt->>'fee','paymentJournal',p.journal,
+          'paymentPosted',dp.event IS NOT NULL,'signer',webos_business.wallet_name(p.signer),
+          'attendance',(SELECT coalesce(jsonb_agg(a.approval ORDER BY a.approval->>'work_day',a.report),'[]')
+              FROM webos_time.pay_attendance a WHERE a.wage=w.id),
+          'expenses',(SELECT coalesce(jsonb_agg(jsonb_build_object('reference',x.reference,'principal',x.principal::text,'fee',x.fee::text,
+              'paidOn',x.paid_on,'expenseRevision',x.accepted_revision,'faceMinor',x.proof->>'faceMinor',
+              'currency',x.proof->>'currency','linked',l.operation IS NOT NULL,'journal',l.journal,
+              'posted',e.event IS NOT NULL OR (l.operation IS NOT NULL AND l.journal IS NULL)) ORDER BY x.operation),'[]')
+            FROM webos_time.pay_expense_sources(w,r.business) x
+            LEFT JOIN webos_time.pay_reimbursement l ON (l.operation,l.wage)=(x.operation,w.id)
+            LEFT JOIN webos_accounting.delivery e ON e.event=l.journal
+            WHERE l.operation IS NOT NULL OR (clerk AND NOT EXISTS(SELECT FROM webos_time.pay_reimbursement used WHERE used.operation=x.operation))))
+          ORDER BY w.worker_name,w.id),'[]')
+        FROM webos_time.pay_wage w LEFT JOIN webos_accounting.delivery ac ON ac.event=w.accrual
+        LEFT JOIN webos_time.pay_payment p ON p.wage=w.id LEFT JOIN webos_accounting.delivery dp ON dp.event=p.journal
+        WHERE w.run=r.id AND (sees_all OR w.worker=who)));
+END $$;
+
+REVOKE ALL ON FUNCTION webos_time.pay_actor(text),webos_time.pay_supervisor(uuid,text),webos_time.pay_bookkeeper(uuid,text),
+    webos_time.pay_wallet_actor(uuid,text),webos_time.pay_source(text,uuid,text,text),webos_time.pay_accounts(bigint,jsonb),
+    webos_time.pay_chart(uuid,date),webos_time.pay_unclaimed(uuid,date,date),webos_time.pay_calculate(uuid,date,date,uuid[],jsonb),
+    webos_time.pay_expense_sources(webos_time.pay_wage,uuid)
+FROM PUBLIC;
+REVOKE ALL ON FUNCTION webos_time.pay_books(uuid,uuid,text),webos_time.pay_configure(uuid,uuid,text,uuid,text,text,jsonb),
+    webos_time.pay_options(uuid,date,date),webos_time.pay_preview(uuid,date,date,uuid[],jsonb),
+    webos_time.pay_approve(uuid,uuid,text,date,date,uuid[],jsonb,text,text),webos_time.pay_wage_command(uuid,uuid,bigint,uuid,boolean,boolean),
+    webos_time.pay_link_expense(uuid,uuid,text),webos_time.pay_list(),webos_time.pay_open(uuid)
+FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_time.pay_books(uuid,uuid,text),webos_time.pay_configure(uuid,uuid,text,uuid,text,text,jsonb),
+    webos_time.pay_options(uuid,date,date),webos_time.pay_preview(uuid,date,date,uuid[],jsonb),
+    webos_time.pay_approve(uuid,uuid,text,date,date,uuid[],jsonb,text,text),webos_time.pay_wage_command(uuid,uuid,bigint,uuid,boolean,boolean),
+    webos_time.pay_link_expense(uuid,uuid,text),webos_time.pay_list(),webos_time.pay_open(uuid)
+TO :"files_role";
+
+COMMIT;
