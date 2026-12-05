@@ -359,6 +359,8 @@ BEGIN
     SELECT * INTO STRICT chart FROM webos_time.pay_chart(run.business,x.paid_on);
     SELECT r.* INTO STRICT old_route FROM webos_accounting.route r JOIN webos_accounting.event e USING(route) WHERE e.event=x.journal;
     already_booked:=(old_route.destination,old_route.destination_book)=((chart.posting).destination,(chart.posting).destination_book);
+    IF old_route.source_book='XCC' AND NOT already_booked THEN
+        RAISE EXCEPTION 'Use the XCC book that already holds the reimbursement principal' USING ERRCODE='WF409'; END IF;
     IF already_booked AND NOT EXISTS(SELECT FROM webos_accounting.event_line l WHERE l.event=x.journal
             AND (l.account,l.amount)=(chart.mapping->>'wallet',-x.principal*100)) THEN
         RAISE EXCEPTION 'Reconcile the original wallet principal in the CC book before linking the fee' USING ERRCODE='WF409'; END IF;
@@ -370,7 +372,7 @@ BEGIN
         event_id:=webos_accounting.emit(chart.posting,'reimbursement:'||x.operation,(chart.posting).starting_ordinal,
             'payroll-expense-payment',x.paid_on,'XCC','Reimbursement · '||w.worker_name||' · Ledger '||reference_text,
             lines,NULL,NULL);
-        INSERT INTO webos_accounting.prerequisite VALUES(event_id,x.journal);
+        IF already_booked THEN INSERT INTO webos_accounting.prerequisite VALUES(event_id,x.journal); END IF;
     END IF;
     INSERT INTO webos_time.pay_reimbursement(operation,wage,request_id,linked_by,original_journal,journal,same_book)
         VALUES(x.operation,wage_id,target,who,x.journal,event_id,already_booked) RETURNING * INTO prior;
